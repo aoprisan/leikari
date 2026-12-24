@@ -1,0 +1,157 @@
+namespace leikari.stop_tests
+
+const MS: u64 = 1000000
+
+@derive(Copy, Eq, Show)
+enum Msg { Add(u64), Slow(u64), Boom }
+
+fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ms * MS)) }
+
+fn shut(restarts: u64) -> leikari.Exit { .Shutdown { restarts } }
+
+/// Counts, and notes `id * 1000 + total` after every message.
+fn count(g: leikari.Group, seat: u64, id: u64, mailbox: std.sync.Channel<Msg>, log: std.sync.Channel<u64>) -> leikari.Exit needs { std.sys.Clock } {
+    g.run(seat, mailbox, { => 0u64 }, { (mut n: u64, move m: Msg) -> leikari.Step =>
+        match m {
+            .Add(k) => { n = n + k },
+            .Slow(ms) => { nap(ms); n = n + 1 },
+            .Boom => { return leikari.Step.Crash { reason: "boom" } },
+        }
+        let _ = log.send(id * 1000 + n)
+        leikari.Step.Continue
+    })
+}
+
+/// Child 0 is stopped in the middle of a message with more waiting. Child 1 goes on, crashes, and goes on.
+fn stop_the_first() needs { std.sys.Clock, std.tasks.Tasks } {
+    let g = leikari.Group.new(.OneForAll, .{}, 3)
+    let a = std.sync.Channel.new<Msg>(8)
+    let b = std.sync.Channel.new<Msg>(8)
+    let log = std.sync.Channel.new<u64>(0)
+    let (x, y) = scope {
+        let ta = fork { count(g, 0, 0, a, log) }
+        let tb = fork { count(g, 1, 1, b, log) }
+        let _ = a.send(.Slow(60))
+        let _ = a.send(.Add(7))
+        let _ = b.send(.Add(5))
+        nap(30)
+        assert g.stop(0)
+        assert g.stop(0)
+        // Nobody ever sat there.
+        assert !g.stop(2)
+        // About to end, so no restart, but its siblings are none the worse.
+        assert !g.restart(0)
+        let _ = b.send(.Add(1))
+        let x = std.tasks.Task.join_ok(move ta)
+        assert !g.stop(0)
+        let _ = b.send(.Boom)
+        let _ = b.send(.Add(2))
+        nap(30)
+        g.shutdown()
+        assert !g.stop(1)
+        (move x, std.tasks.Task.join_ok(move tb))
+    }
+    leikari.Group.release(move g)
+    assert x == shut(0)
+    assert y == shut(1)
+    assert std.sync.Channel.into_vec(move a) == [Msg.Add(7)]
+    assert std.sync.Channel.into_vec(move b).is_empty()
+    assert std.sync.Channel.into_vec(move log) == [1005, 1006, 1, 1002]
+}
+
+@tag("vm")
+test "one child ends after the message in hand and the rest go on" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { stop_the_first() }
+}
+
+@timeout(ms: 20000)
+test "on real threads: one child ends after the message in hand and the rest go on" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } { stop_the_first() }
+}
+
+@tag("vm")
+test "a child that waits out a backoff or crashes after the request ends too" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForOne, .{ backoff_ns: 1000 * MS }, 2)
+        let a = std.sync.Channel.new<Msg>(4)
+        let b = std.sync.Channel.new<Msg>(4)
+        let log = std.sync.Channel.new<u64>(0)
+        let from = std.sys.Clock.now()
+        let (x, y) = scope {
+            let ta = fork { count(g, 0, 0, a, log) }
+            let tb = fork {
+                g.run(1, b, { => () }, { (mut _s: (), move _m: Msg) -> leikari.Step =>
+                    nap(50)
+                    leikari.Step.Crash { reason: "late" }
+                })
+            }
+            let _ = a.send(.Boom)
+            let _ = b.send(.Boom)
+            nap(20)
+            assert g.stop(0) && g.stop(1)
+            (std.tasks.Task.join_ok(move ta), std.tasks.Task.join_ok(move tb))
+        }
+        assert std.sys.Clock.now() - from < 100 * MS
+        assert x == shut(0) && y == shut(0)
+        // The first crash was granted its restart, the second was not.
+        assert g.next_crash() is .Some(first) && first.verdict == .Restarted { wait_ns: 1000 * MS }
+        assert g.next_crash() is .Some(second) && second.verdict == .Ended
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move a)
+        std.sync.Channel.release(move b)
+        std.sync.Channel.release(move log)
+    }
+}
+
+@tag("vm")
+test "a branch ends whole and in reverse, a pool leaves its mail, and a sibling goes on" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForAll, .{}, 3)
+        let inner_a = std.sync.Channel.new<Msg>(4)
+        let inner_b = std.sync.Channel.new<Msg>(4)
+        let c = std.sync.Channel.new<Msg>(4)
+        let p = leikari.Pool.new<u64, u64>(2, 4, 1, .{})
+        let log = std.sync.Channel.new<u64>(0)
+        let (x, y, z) = scope {
+            let branch = fork {
+                g.run_group(0, .OneForOne, .{}, 2, { (inner: leikari.Group) -> () =>
+                    scope {
+                        let a = fork { count(inner, 0, 10, inner_a, log); let _ = log.send(1) }
+                        let b = fork { count(inner, 1, 11, inner_b, log); let _ = log.send(2) }
+                        let _ = std.tasks.Task.join_ok(move a)
+                        let _ = std.tasks.Task.join_ok(move b)
+                    }
+                })
+            }
+            let pool = fork {
+                g.run_pool(1, p, 1, { (_a: u64) -> u64 => 0u64 }, { (_a: u64, mut _n: u64, move ms: u64) -> leikari.Step =>
+                    nap(ms)
+                    leikari.Step.Continue
+                })
+            }
+            let other = fork { count(g, 2, 2, c, log) }
+            assert p.try_send(0, 40) is .Ok(_)
+            assert p.try_send(1, 9) is .Ok(_)
+            nap(10)
+            assert g.stop(0) && g.stop(1)
+            let x = std.tasks.Task.join_ok(move branch)
+            let y = std.tasks.Task.join_ok(move pool)
+            let _ = c.send(.Add(4))
+            std.sync.Channel.close(c)
+            (move x, move y, std.tasks.Task.join_ok(move other))
+        }
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move inner_a)
+        std.sync.Channel.release(move inner_b)
+        std.sync.Channel.release(move c)
+        assert x == shut(0) && y == shut(0)
+        assert z == .Closed { restarts: 0 }
+        assert std.sync.Channel.into_vec(move log) == [2, 1, 2004]
+        let reports = leikari.Pool.finish(move p)
+        assert reports[0].exit == shut(0) && reports[0].left.is_empty()
+        assert reports[1].exit == shut(0) && reports[1].left == [9u64]
+    }
+}

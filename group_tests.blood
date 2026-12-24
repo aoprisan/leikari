@@ -16,6 +16,14 @@ enum Mutant {
     LeavesBeforeRebuilding,
     /// Follows another strategy than the one asked for.
     Follows(leikari.Strategy),
+    /// A restart on request spares the siblings.
+    RestartsAlone,
+    /// A restart on request counts as a crash.
+    CountsRequests,
+    /// Asking one child to end ends the group.
+    StopsEverybody,
+    /// A child that was asked to end is restarted when it crashes.
+    RestartsTheStopped,
 }
 
 @derive(Copy, Eq, Hash)
@@ -27,6 +35,10 @@ enum Act {
     /// It handles the message in hand.
     Handle(u64),
     Crash(u64),
+    /// Somebody asks for the child to start over.
+    Restart(u64),
+    /// Somebody asks for the child alone to end.
+    Stop(u64),
     Finish(u64),
     /// Someone sends the child a message.
     Send(u64),
@@ -41,17 +53,25 @@ struct World {
     /// A message carries whether its receiver was `old` when it was sent.
     mailbox: Vec<Option<bool>>,
     hand: Vec<Option<bool>>,
+    /// Who was asked to end alone.
+    asked: Vec<bool>,
+    /// The whole group has a reason to end: a shutdown, or a child that gave up.
+    over: bool,
     granted: u64,
     wrong_order: bool,
+    /// Left though nobody asked for it.
+    uncalled: bool,
     late_restart: bool,
     stale: bool,
     needless: bool,
+    /// Gave up before the limit was spent.
+    hasty: bool,
 }
 
 const LIMIT: u64 = 2
 
 @derive(Copy)
-struct Supervision { strategy: leikari.Strategy, children: u64, mutant: Mutant }
+struct Supervision { strategy: leikari.Strategy, children: u64, mutant: Mutant, stops: bool }
 
 fn must_restart(s: leikari.Strategy, crashed: u64, other: u64) -> bool {
     if other == crashed || s == .OneForAll { return true }
@@ -80,6 +100,7 @@ fn crash(m: Supervision, mut w: World, child: u64) -> leikari.Ruling {
     let p: leikari.Policy = .{ max_restarts: LIMIT }
     if m.mutant == .RestartsDuringShutdown && w.roster.stopping { return .Restart { wait_ns: 0 } }
     if m.mutant == .CountsPerChild { w.roster.history = leikari.Restarts.new() }
+    if m.mutant == .RestartsTheStopped { w.roster.leaving[child] = false }
     w.roster.crash(child, p, 0)
 }
 
@@ -88,11 +109,12 @@ impl verify.Model<World, Act> for Supervision {
         let followed = match m.mutant { .Follows(other) => other, _ => m.strategy }
         let w = World {
             roster: leikari.Roster.new(followed, m.children), old: [], mailbox: [], hand: [],
-            granted: 0, wrong_order: false, late_restart: false, stale: false, needless: false,
+            asked: [], over: false, granted: 0, wrong_order: false, uncalled: false, late_restart: false, stale: false, needless: false, hasty: false,
         }
         for child in 0..m.children {
             let _ = w.roster.enter(child)
             w.old.push(false)
+            w.asked.push(false)
             w.mailbox.push(.None)
             w.hand.push(.None)
         }
@@ -100,13 +122,15 @@ impl verify.Model<World, Act> for Supervision {
     }
     fn actions(m: Self, w: World, mut out: Vec<Act>) {
         // A state that is already wrong needs no successors.
-        if w.wrong_order || w.late_restart || w.stale || w.needless || w.granted > LIMIT { return }
+        if w.wrong_order || w.uncalled || w.late_restart || w.stale || w.needless || w.hasty || w.granted > LIMIT { return }
         out.push(.Shutdown)
         for child in 0..m.children {
             out.push(.Look(child))
             out.push(.Take(child))
             out.push(.Handle(child))
             out.push(.Crash(child))
+            out.push(.Restart(child))
+            if m.stops { out.push(.Stop(child)) }
             out.push(.Finish(child))
             out.push(.Send(child))
         }
@@ -116,10 +140,11 @@ impl verify.Model<World, Act> for Supervision {
         if a is .Shutdown {
             if w.roster.stopping { return .None }
             next.roster.stopping = true
+            next.over = true
             return .Some(next)
         }
         let child = match a {
-            .Look(c) | .Take(c) | .Handle(c) | .Crash(c) | .Finish(c) | .Send(c) => c,
+            .Look(c) | .Take(c) | .Handle(c) | .Crash(c) | .Restart(c) | .Stop(c) | .Finish(c) | .Send(c) => c,
             .Shutdown => 0,
         }
         if w.roster.seats[child] != .Running { return .None }
@@ -132,8 +157,9 @@ impl verify.Model<World, Act> for Supervision {
                     .Rebuild => rebuild(mut next, child),
                     .Leave => {
                         next.roster.exit(child)
+                        next.uncalled = !w.over && !w.asked[child]
                         for later in child + 1..m.children {
-                            if w.roster.seats[later] == .Running { next.wrong_order = true }
+                            if !w.asked[child] && w.roster.seats[later] == .Running { next.wrong_order = true }
                         }
                     },
                 }
@@ -160,10 +186,29 @@ impl verify.Model<World, Act> for Supervision {
                             if must_restart(m.strategy, child, other) { next.old[other] = true }
                         }
                         rebuild(mut next, child)
-                        next.late_restart = w.roster.stopping
+                        next.late_restart = w.roster.stopping || w.asked[child]
                     },
-                    .GiveUp | .Leave => next.roster.exit(child),
+                    .GiveUp => { next.hasty = w.granted < LIMIT; next.over = true; next.roster.exit(child) },
+                    .Leave => next.roster.exit(child),
                 }
+            },
+            .Restart(_) => {
+                if m.mutant == .RestartsAlone {
+                    if w.roster.stopping { return .None }
+                    next.roster.outdate(child)
+                } else {
+                    if !next.roster.restart(child) { return .None }
+                }
+                if m.mutant == .CountsRequests { let _ = next.roster.history.crash(.{ max_restarts: LIMIT }, 0) }
+                for other in 0..m.children {
+                    if w.roster.seats[other] == .Running && must_restart(m.strategy, child, other) { next.old[other] = true }
+                }
+            },
+            .Stop(_) => {
+                if w.asked[child] { return .None }
+                if m.mutant == .StopsEverybody { next.roster.stopping = true; next.roster.leaving[child] = true }
+                else if !next.roster.stop(child) { return .None }
+                next.asked[child] = true
             },
             .Finish(_) => next.roster.exit(child),
             .Send(to) => {
@@ -176,10 +221,17 @@ impl verify.Model<World, Act> for Supervision {
     }
     fn check(m: Self, w: World, mut broken: Vec<verify.FailureId>) {
         if w.wrong_order { broken.push(verify.FailureId.invariant("leave", .Custom("before a later child"))) }
+        if w.uncalled { broken.push(verify.FailureId.invariant("leave", .Custom("nobody asked"))) }
         if w.late_restart { broken.push(verify.FailureId.invariant("crash", .Custom("restarted during shutdown"))) }
         if w.granted > LIMIT { broken.push(verify.FailureId.invariant("crash", .Custom("over the group's limit"))) }
         if w.stale { broken.push(verify.FailureId.invariant("handle", .Custom("stale state"))) }
         if w.needless { broken.push(verify.FailureId.invariant("rebuild", .Custom("without a reason"))) }
+        if w.hasty { broken.push(verify.FailureId.invariant("crash", .Custom("gave up too early"))) }
+        for child in 0..m.children {
+            if w.asked[child] && w.roster.seats[child] == .Running && !w.roster.may_leave(child) {
+                broken.push(verify.FailureId.invariant("leave", .Custom("stuck")))
+            }
+        }
         // A shutdown can always go on: the last running child may leave.
         if w.roster.stopping {
             let last: Option<u64> = .None
@@ -195,14 +247,14 @@ impl verify.Named<Act> for Supervision {
     fn action_name(_m: Self, a: Act) -> str {
         match a {
             .Look(c) => "look $c", .Take(c) => "take $c", .Handle(c) => "handle $c",
-            .Crash(c) => "crash $c", .Finish(c) => "finish $c", .Send(c) => "send $c",
+            .Crash(c) => "crash $c", .Restart(c) => "restart $c", .Stop(c) => "stop $c", .Finish(c) => "finish $c", .Send(c) => "send $c",
             .Shutdown => "shutdown",
         }
     }
 }
 
-fn explore(strategy: leikari.Strategy, children: u64, mutant: Mutant) -> verify.Proof<Act> {
-    verify.spec<Supervision, World, Act>(Supervision { strategy, children, mutant })
+fn explore(strategy: leikari.Strategy, children: u64, mutant: Mutant, stops: bool = false) -> verify.Proof<Act> {
+    verify.spec<Supervision, World, Act>(Supervision { strategy, children, mutant, stops })
         .try_explore(.{ name: "group" }).verdict
 }
 
@@ -210,6 +262,13 @@ fn explore(strategy: leikari.Strategy, children: u64, mutant: Mutant) -> verify.
 test "model: a group shuts down in reverse, shares one limit and restarts exactly those it must" {
     for strategy in [leikari.Strategy.OneForOne, .OneForAll, .RestForOne] {
         for children in 1u64..=3 { explore(strategy, children, .None).assert_proved() }
+    }
+}
+
+@timeout(ms: 120000)
+test "model: the same when single children are asked to end" {
+    for strategy in [leikari.Strategy.OneForOne, .OneForAll, .RestForOne] {
+        for children in 1u64..=2 { explore(strategy, children, .None, true).assert_proved() }
     }
 }
 
@@ -229,6 +288,14 @@ test "model: broken groups are caught for the right reason" {
             op: .Some("handle"), kind: .Some(.Custom("stale state"))),
         verify.breaks("rest-for-one restarts earlier children", explore(.RestForOne, 2, .Follows(.OneForAll)),
             op: .Some("rebuild"), kind: .Some(.Custom("without a reason"))),
+        verify.breaks("a request spares the siblings", explore(.OneForAll, 2, .RestartsAlone),
+            op: .Some("handle"), kind: .Some(.Custom("stale state"))),
+        verify.breaks("a request counts as a crash", explore(.OneForOne, 1, .CountsRequests),
+            op: .Some("crash"), kind: .Some(.Custom("gave up too early"))),
+        verify.breaks("stopping one stops everybody", explore(.OneForOne, 2, .StopsEverybody, true),
+            op: .Some("leave"), kind: .Some(.Custom("nobody asked"))),
+        verify.breaks("restarts a child that was asked to end", explore(.OneForOne, 1, .RestartsTheStopped, true),
+            op: .Some("crash"), kind: .Some(.Custom("restarted during shutdown"))),
     ])
 }
 

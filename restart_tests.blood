@@ -1,0 +1,141 @@
+namespace leikari.restart_tests
+
+const MS: u64 = 1000000
+
+@derive(Copy, Eq, Show)
+enum Msg { Add(u64), Slow(u64), Again, Boom }
+
+fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ms * MS)) }
+
+/// Counts, and notes `id * 1000 + total` after every message.
+fn count(g: leikari.Group, seat: u64, id: u64, mailbox: std.sync.Channel<Msg>, log: std.sync.Channel<u64>) -> leikari.Exit needs { std.sys.Clock } {
+    g.run(seat, mailbox, { => 0u64 }, { (mut n: u64, move m: Msg) -> leikari.Step =>
+        match m {
+            .Add(k) => { n = n + k },
+            .Slow(ms) => { nap(ms); n = n + 1 },
+            .Again => { assert g.restart(seat); n = n + 100 },
+            .Boom => { return leikari.Step.Crash { reason: "boom" } },
+        }
+        let _ = log.send(id * 1000 + n)
+        leikari.Step.Continue
+    })
+}
+
+/// Three children have counted to 5. Child 1 is restarted, and each gets another 1.
+fn restart_the_middle(strategy: leikari.Strategy) -> (Vec<u64>, Vec<leikari.Exit>) needs { std.sys.Clock, std.tasks.Tasks } {
+    // No crash is allowed, so a restart that counted as one would show.
+    let g = leikari.Group.new(strategy, .{ max_restarts: 0, backoff_ns: 1000 * MS }, 3)
+    let boxes: Vec<std.sync.Channel<Msg>> = [std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8)]
+    let log = std.sync.Channel.new<u64>(0)
+    let exits: Vec<leikari.Exit> = scope {
+        let a = fork { count(g, 0, 0, boxes[0], log) }
+        let b = fork { count(g, 1, 1, boxes[1], log) }
+        let c = fork { count(g, 2, 2, boxes[2], log) }
+        for child in 0u64..3 { let _ = boxes[child].send(.Add(5)); nap(1) }
+        // All wait now, and look up by themselves only later: the messages must do it.
+        nap(1)
+        assert g.restart(1)
+        for child in 0u64..3 { let _ = boxes[child].send(.Add(1)); nap(20) }
+        g.shutdown()
+        assert !g.restart(1)
+        [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c)]
+    }
+    assert g.next_crash() is .None
+    leikari.Group.release(move g)
+    for box in move boxes { std.sync.Channel.release(move box) }
+    (std.sync.Channel.into_vec(move log).slice(3, 6), move exits)
+}
+
+fn shut(restarts: u64) -> leikari.Exit { .Shutdown { restarts } }
+
+@tag("vm")
+test "a restart on request follows the strategy and is no crash" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (one, a) = restart_the_middle(.OneForOne)
+        assert one == [6, 1001, 2006]
+        assert a == [shut(0), shut(1), shut(0)]
+        let (rest, b) = restart_the_middle(.RestForOne)
+        assert rest == [6, 1001, 2001]
+        assert b == [shut(0), shut(1), shut(1)]
+        let (all, c) = restart_the_middle(.OneForAll)
+        assert all == [1, 1001, 2001]
+        assert c == [shut(1), shut(1), shut(1)]
+    }
+}
+
+@timeout(ms: 20000)
+test "on real threads: a restart on request reaches a waiting child" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let (rest, _) = restart_the_middle(.RestForOne)
+        assert rest == [6, 1001, 2001]
+    }
+}
+
+@tag("vm")
+test "a running handler finishes on its old state, also when it asks by itself" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForOne, .{}, 2)
+        let mailbox = std.sync.Channel.new<Msg>(8)
+        let log = std.sync.Channel.new<u64>(0)
+        for m in [Msg.Add(5), .Slow(30), .Add(1), .Again, .Add(1)] { let _ = mailbox.send(m) }
+        let exit = scope {
+            let a = fork { count(g, 0, 0, mailbox, log) }
+            nap(10)
+            // In the middle of `Slow`. Twice is no different from once.
+            assert g.restart(0)
+            assert g.restart(0)
+            // Nobody ever sat there.
+            assert !g.restart(1)
+            std.sync.Channel.close(mailbox)
+            std.tasks.Task.join_ok(move a)
+        }
+        assert !g.restart(0)
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move mailbox)
+        assert std.sync.Channel.into_vec(move log) == [5, 6, 1, 101, 1]
+        assert exit == .Closed { restarts: 2 }
+    }
+}
+
+@tag("vm")
+test "a branch and a pool start over on request, with their mail" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForOne, .{ max_restarts: 0 }, 2)
+        let mailbox = std.sync.Channel.new<Msg>(8)
+        let p = leikari.Pool.new<u64, u64>(4, 4, 1, .{})
+        let log = std.sync.Channel.new<u64>(0)
+        let (a, b) = scope {
+            let branch = fork {
+                g.run_group(0, .OneForOne, .{}, 1, { (inner: leikari.Group) -> () => let _ = count(inner, 0, 0, mailbox, log) })
+            }
+            let pool = fork {
+                g.run_pool(1, p, 2, { (_a: u64) -> u64 => 0u64 }, { (a: u64, mut n: u64, move k: u64) -> leikari.Step =>
+                    n = n + k
+                    let _ = log.send(1000 * a + n)
+                    leikari.Step.Continue
+                })
+            }
+            let _ = mailbox.send(.Add(5))
+            nap(1)
+            assert p.try_send(3, 5) is .Ok(_)
+            nap(1)
+            assert g.restart(0)
+            assert g.restart(1)
+            let _ = mailbox.send(.Add(1))
+            nap(40)
+            assert p.try_send(3, 1) is .Ok(_)
+            nap(20)
+            g.shutdown()
+            (std.tasks.Task.join_ok(move branch), std.tasks.Task.join_ok(move pool))
+        }
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move mailbox)
+        let _ = leikari.Pool.finish(move p)
+        assert std.sync.Channel.into_vec(move log) == [5, 3005, 1, 3001]
+        assert a == shut(1)
+        assert b == shut(1)
+    }
+}
