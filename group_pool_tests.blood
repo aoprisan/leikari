@@ -1,0 +1,387 @@
+namespace leikari.group_pool_tests
+
+const MS: u64 = 1000000
+
+// ---- one restart, several workers, step by step ----
+// A model of the protocol between `Group.pulse_pool` and `Pool.turn`, not of their code. Worker 0 runs
+// actor 0 and worker 1 runs actor 1.
+
+@derive(Copy, Eq)
+enum Mutant { None, RaisesAfterUnlocking, TellsEveryWorker }
+
+@derive(Copy, Eq, Hash)
+enum Act {
+    /// A sibling crashes: the pool's seat has to start over.
+    Crash,
+    /// A worker takes a message that was sent just now.
+    Take(u64),
+    /// It asks the group, under the group's lock.
+    Look(u64),
+    /// Only the first mutant: it raises the generation by itself.
+    Raise(u64),
+    /// It compares generations, rebuilds if they differ, and handles the message.
+    Handle(u64),
+}
+
+@derive(Copy, Eq, Hash)
+enum Phase { Free, Holding, Told, Ready }
+
+@derive(Eq, Hash)
+struct World {
+    crashes: u64,
+    /// Whether a worker has still to be told. The second one is for the second mutant.
+    marked: Vec<bool>,
+    generation: u64,
+    built_in: Vec<u64>,
+    /// By the model's own account: the actor's state is older than the last crash.
+    old: Vec<bool>,
+    /// The message in hand was sent after a crash that the actor's state is older than.
+    newer: Vec<bool>,
+    /// How many crashes there had been when the message in hand was sent.
+    sent_at: Vec<u64>,
+    /// The state has taken in a message that was sent after the last crash. Losing it now would be wrong.
+    /// (An actor may well rebuild twice when a second crash comes while it handles something older.)
+    precious: Vec<bool>,
+    workers: Vec<Phase>,
+    stale: bool,
+    needless: bool,
+}
+
+@derive(Copy)
+struct OneSeat { mutant: Mutant }
+
+impl verify.Model<World, Act> for OneSeat {
+    fn init(_m: Self, mut out: Vec<World>) {
+        out.push(World {
+            crashes: 0, marked: [false, false], generation: 0, built_in: [0, 0], old: [false, false],
+            newer: [false, false], sent_at: [0, 0], precious: [false, false], workers: [Phase.Free, Phase.Free], stale: false, needless: false,
+        })
+    }
+    fn actions(_m: Self, _w: World, mut out: Vec<Act>) {
+        out.push(.Crash)
+        for i in 0u64..2 { for a in [Act.Take(i), .Look(i), .Raise(i), .Handle(i)] { out.push(a) } }
+    }
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        let next = w.clone()
+        match a {
+            .Crash => {
+                if w.crashes == 2 { return .None }
+                next.crashes = w.crashes + 1
+                next.old = [true, true]
+                next.precious = [false, false]
+                next.marked = [true, m.mutant == .TellsEveryWorker]
+            },
+            .Take(i) => {
+                if w.workers[i] != .Free { return .None }
+                next.newer[i] = w.old[i]
+                next.sent_at[i] = w.crashes
+                next.workers[i] = .Holding
+            },
+            .Look(i) => {
+                if w.workers[i] != .Holding { return .None }
+                let flag = if m.mutant == .TellsEveryWorker { i } else { 0 }
+                next.workers[i] = .Ready
+                if w.marked[flag] {
+                    next.marked[flag] = false
+                    if m.mutant == .RaisesAfterUnlocking { next.workers[i] = .Told } else { next.generation = w.generation + 1 }
+                }
+            },
+            .Raise(i) => {
+                if w.workers[i] != .Told { return .None }
+                next.generation = w.generation + 1
+                next.workers[i] = .Ready
+            },
+            .Handle(i) => {
+                if w.workers[i] != .Ready { return .None }
+                next.workers[i] = .Free
+                next.newer[i] = false
+                next.sent_at[i] = 0
+                next.precious[i] = w.sent_at[i] == w.crashes
+                if w.built_in[i] != w.generation {
+                    next.built_in[i] = w.generation
+                    next.needless = w.precious[i]
+                    next.old[i] = false
+                } else {
+                    next.stale = w.newer[i]
+                }
+            },
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        if w.stale { broken.push(verify.FailureId.invariant("handle", .Custom("stale state"))) }
+        if w.needless { broken.push(verify.FailureId.invariant("handle", .Custom("fresh state thrown away"))) }
+    }
+}
+
+impl verify.Named<Act> for OneSeat {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Crash => "crash", .Take(i) => "take $i", .Look(i) => "look $i", .Raise(i) => "raise $i", .Handle(i) => "handle $i",
+        }
+    }
+}
+
+fn one_seat(mutant: Mutant) -> verify.Proof<Act> {
+    verify.spec<OneSeat, World, Act>(OneSeat { mutant }).try_explore(.{ name: "one seat" }).verdict
+}
+
+@timeout(ms: 60000)
+test "model: every worker sees a restart in time, and no actor loses what it took in since" {
+    one_seat(.None).assert_proved()
+}
+
+test "model: broken ways to tell several workers are caught" {
+    verify.assert_all_break([
+        verify.breaks("raises after unlocking", one_seat(.RaisesAfterUnlocking),
+            op: .Some("handle"), kind: .Some(.Custom("stale state"))),
+        verify.breaks("tells every worker", one_seat(.TellsEveryWorker),
+            op: .Some("handle"), kind: .Some(.Custom("fresh state thrown away"))),
+    ])
+}
+
+// ---- the real thing ----
+
+@derive(Copy, Eq, Show)
+enum Msg { Add(u64), Slow(u64), Boom, Quit }
+
+/// Pool actors count, and note `(actor, total)` after every message.
+fn pool_child(g: leikari.Group, seat: u64, p: leikari.Pool<u64, Msg>, workers: u64, log: std.sync.Channel<(u64, u64)>) -> leikari.Exit needs { std.sys.Clock, std.tasks.Tasks } {
+    g.run_pool(seat, p, workers, { (_a: u64) -> u64 => 0u64 }, { (a: u64, mut n: u64, move m: Msg) -> leikari.Step =>
+        match m {
+            .Add(k) => { n = n + k; let _ = log.send((a, n)); leikari.Step.Continue },
+            .Slow(ms) => { nap(ms); n = n + 1; let _ = log.send((a, n)); leikari.Step.Continue },
+            .Boom => leikari.Step.Crash { reason: "pool boom" },
+            .Quit => leikari.Step.Stop,
+        }
+    })
+}
+
+/// A child that crashes on `Boom` and passes everything else on to pool actor 0.
+fn sender(g: leikari.Group, seat: u64, mailbox: std.sync.Channel<Msg>, p: leikari.Pool<u64, Msg>) -> leikari.Exit needs { std.sys.Clock } {
+    g.run(seat, mailbox, { => () }, { (mut _s: (), move m: Msg) -> leikari.Step =>
+        if m is .Boom { return leikari.Step.Crash { reason: "boom" } }
+        assert p.try_send(0, m) is .Ok(_)
+        leikari.Step.Continue
+    })
+}
+
+fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ms * MS)) }
+
+fn totals(move log: std.sync.Channel<(u64, u64)>, actor: u64) -> Vec<u64> {
+    std.sync.Channel.into_vec(move log).filter({ x => x.0 == actor }).map({ x => x.1 })
+}
+
+/// The sender in seat 0 crashes and at once sends pool actor 0 three messages.
+fn crash_next_door(strategy: leikari.Strategy, workers: u64) -> (Vec<u64>, leikari.Exit) needs { std.sys.Clock, std.tasks.Tasks } {
+    let g = leikari.Group.new(strategy, .{}, 2)
+    let p = leikari.Pool.new<u64, Msg>(3, 8, 1, .{})
+    let mailbox = std.sync.Channel.new<Msg>(8)
+    let log = std.sync.Channel.new<(u64, u64)>(0)
+    let exit = scope {
+        let s = fork { sender(g, 0, mailbox, p) }
+        let w = fork { pool_child(g, 1, p, workers, log) }
+        assert p.try_send(0, .Add(5)) is .Ok(_)
+        // The workers now wait, and look up next at 15 ms. The crash and the messages come before.
+        nap(11)
+        for m in [Msg.Boom, .Add(1), .Add(1), .Add(1)] { let _ = mailbox.send(m) }
+        nap(40)
+        g.shutdown()
+        let _ = std.tasks.Task.join_ok(move s)
+        std.tasks.Task.join_ok(move w)
+    }
+    leikari.Group.release(move g)
+    let _ = leikari.Pool.finish(move p)
+    std.sync.Channel.release(move mailbox)
+    (totals(move log, 0), exit)
+}
+
+@tag("vm")
+test "a crash next door rebuilds pool actors once, before they handle anything newer" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        for workers in 1u64..=3 {
+            let (seen, exit) = crash_next_door(.OneForAll, workers)
+            // Rebuilt twice would show as a second 1.
+            assert seen == [5, 1, 2, 3]
+            assert exit == .Shutdown { restarts: 1 }
+        }
+        let (seen, exit) = crash_next_door(.OneForOne, 2)
+        assert seen == [5, 6, 7, 8]
+        assert exit == .Shutdown { restarts: 0 }
+    }
+}
+
+@timeout(ms: 30000)
+test "on real threads: a crash next door rebuilds pool actors exactly once" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        for _ in 0..20 {
+            let (seen, exit) = crash_next_door(.RestForOne, 4)
+            assert seen == [5, 1, 2, 3]
+            assert exit == .Shutdown { restarts: 1 }
+        }
+    }
+}
+
+@tag("vm")
+test "shutdown reaches the pool in its turn, and unread mail comes back" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForOne, .{}, 2)
+        let p = leikari.Pool.new<u64, Msg>(2, 8, 8, .{})
+        let mailbox = std.sync.Channel.new<Msg>(8)
+        let log = std.sync.Channel.new<(u64, u64)>(0)
+        let exit = scope {
+            let w = fork { pool_child(g, 0, p, 2, log) }
+            // A later child that is busy when the shutdown comes and still needs the pool.
+            let late = fork {
+                g.run(1, mailbox, { => () }, { (mut _s: (), move _m: Msg) -> leikari.Step =>
+                    nap(30)
+                    assert p.try_send(1, .Add(7)) is .Ok(_)
+                    nap(20)
+                    leikari.Step.Continue
+                })
+            }
+            let _ = mailbox.send(.Quit)
+            nap(10)
+            g.shutdown()
+            // When the later child has gone at 50 ms, actor 0 is in the middle of this one.
+            nap(35)
+            for m in [Msg.Slow(20), .Add(1), .Add(1)] { assert p.try_send(0, m) is .Ok(_) }
+            let _ = std.tasks.Task.join_ok(move late)
+            std.tasks.Task.join_ok(move w)
+        }
+        assert std.sys.Clock.now() < 80 * MS
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move mailbox)
+        let r = leikari.Pool.finish(move p)
+        let seen = std.sync.Channel.into_vec(move log)
+        assert exit == .Shutdown { restarts: 0 }
+        assert seen.contains((1, 7))
+        assert seen.contains((0, 1))
+        // Taken in hand before the shutdown was seen, or still there: never lost.
+        assert seen.len() + r[0].left.len() == 4
+        assert r[0].left.len() >= 1
+        assert r[0].exit == .Shutdown { restarts: 0 }
+        assert r[1].left.is_empty()
+    }
+}
+
+@tag("vm")
+test "a closed pool is worked off, and its crashes are the group's to tell" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForAll, .{ max_restarts: 0 }, 4)
+        let p = leikari.Pool.new<u64, Msg>(6, 8, 8, .{ max_restarts: 1 })
+        let log = std.sync.Channel.new<(u64, u64)>(0)
+        for m in [Msg.Boom, .Add(2), .Boom, .Add(9)] { assert p.try_send(5, m) is .Ok(_) }
+        assert p.try_send(1, .Add(4)) is .Ok(_)
+        p.close()
+        let exit = pool_child(g, 3, p, 2, log)
+        let .Some(first) = g.next_crash() else { assert false; return }
+        let .Some(second) = g.next_crash() else { assert false; return }
+        assert first.path == [3, 5] && first.reason == "pool boom" && first.verdict == .Restarted { wait_ns: 0 }
+        assert second.path == [3, 5] && second.verdict == .GaveUp
+        assert g.next_crash() is .None
+        assert p.next_crash() is .None
+        // The group allows no crash at all, and does not count this one.
+        assert exit == .Closed { restarts: 0 }
+        leikari.Group.release(move g)
+        let r = leikari.Pool.finish(move p)
+        assert r[5].exit == .GaveUp { restarts: 1, reason: "pool boom" }
+        assert r[5].left == [Msg.Add(9)]
+        let seen = std.sync.Channel.into_vec(move log)
+        assert seen.len() == 2 && seen.contains((5, 2)) && seen.contains((1, 4))
+    }
+}
+
+@tag("vm")
+test "a pool in a branch outlives the branch's restart, with new state and its mail" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForAll, .{}, 2)
+        let p = leikari.Pool.new<u64, Msg>(1, 8, 1, .{})
+        let mailbox = std.sync.Channel.new<Msg>(8)
+        let log = std.sync.Channel.new<(u64, u64)>(0)
+        let exit = scope {
+            let s = fork { sender(g, 0, mailbox, p) }
+            let b = fork {
+                g.run_group(1, .OneForOne, .{}, 1, { (inner: leikari.Group) -> () =>
+                    let _ = pool_child(inner, 0, p, 2, log)
+                })
+            }
+            assert p.try_send(0, .Add(5)) is .Ok(_)
+            nap(11)
+            for m in [Msg.Boom, .Add(1), .Add(1)] { let _ = mailbox.send(m) }
+            nap(60)
+            assert p.try_send(0, .Add(1)) is .Ok(_)
+            nap(20)
+            g.shutdown()
+            let _ = std.tasks.Task.join_ok(move s)
+            std.tasks.Task.join_ok(move b)
+        }
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move mailbox)
+        let r = leikari.Pool.finish(move p)
+        let seen = totals(move log, 0)
+        assert exit == .Shutdown { restarts: 1 }
+        assert r[0].left.is_empty()
+        assert seen[0] == 5
+        // Every message after the crash is there. State starts from 0 after it, and once more when the
+        // branch comes back, wherever that falls.
+        assert seen.len() == 4
+        for i in 1u64..4 { assert seen[i] <= i }
+    }
+}
+
+@tag("vm")
+test "a pool whose branch restarted keeps no state, even if it was idle all along" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForAll, .{}, 2)
+        let p = leikari.Pool.new<u64, Msg>(1, 8, 1, .{})
+        let mailbox = std.sync.Channel.new<Msg>(8)
+        let log = std.sync.Channel.new<(u64, u64)>(0)
+        scope {
+            let s = fork { sender(g, 0, mailbox, p) }
+            let b = fork {
+                g.run_group(1, .OneForOne, .{}, 1, { (inner: leikari.Group) -> () =>
+                    let _ = pool_child(inner, 0, p, 1, log)
+                })
+            }
+            assert p.try_send(0, .Add(5)) is .Ok(_)
+            nap(11)
+            let _ = mailbox.send(.Boom)
+            nap(60)
+            assert p.try_send(0, .Add(1)) is .Ok(_)
+            nap(20)
+            g.shutdown()
+            let _ = std.tasks.Task.join_ok(move s)
+            let _ = std.tasks.Task.join_ok(move b)
+        }
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move mailbox)
+        let _ = leikari.Pool.finish(move p)
+        assert totals(move log, 0) == [5, 1]
+    }
+}
+
+@timeout(ms: 20000)
+test "on real threads: cancelling the scope ends a pool in a group" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let g = leikari.Group.new(.OneForOne, .{}, 1)
+        let p = leikari.Pool.new<u64, Msg>(1, 8, 1, .{})
+        let log = std.sync.Channel.new<(u64, u64)>(0)
+        let exit = scope {
+            let w = fork { pool_child(g, 0, p, 2, log) }
+            nap(20)
+            std.tasks.CancelToken.cancel(std.tasks.scope_token())
+            std.tasks.Task.join_ok(move w)
+        }
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move log)
+        let r = leikari.Pool.finish(move p)
+        assert exit == .Cancelled { restarts: 0 }
+        assert r[0].exit == .Cancelled { restarts: 0 }
+    }
+}

@@ -9,7 +9,7 @@ The name: Icelandic for "actor" or "player".
 ## Limits
 
 - **Traps are not supervised.** A trap (overflow, index out of bounds, a failed `assert`) aborts the whole process and skips `defer`. Supervision covers `Step.Crash` and scope cancellation, nothing else.
-- **`run` and `Group` use one OS thread per actor, and one more per nested group.** Plan for dozens. Blood 0.0.22 allows 254 threads on a 4-CPU machine and gives each an 8 MiB stack. `Pool` runs many actors on few threads.
+- **`run` and `Group` use one OS thread per actor, and one more per nested group or pool.** Plan for dozens. Blood 0.0.22 allows 254 threads on a 4-CPU machine and gives each an 8 MiB stack. `Pool` runs many actors on few threads.
 - **The message that crashes an actor is gone.** It is not redelivered.
 - **A timed-out `ask` has an unknown outcome.** The actor may still act on it. Only `Full` and `Undelivered` mean that it never saw the request.
 - **Everything ends with its scope.** There is no global actor system, no detached actor, no actor registry, no clustering and no persistence.
@@ -48,6 +48,7 @@ let unread = std.sync.Channel.into_vec(move mailbox)
 | `Policy` | Restarts allowed per window, exponential backoff, a cap, optional jitter |
 | `Group` | Several children under one restart limit: one-for-one, one-for-all or rest-for-one, shutdown in reverse order |
 | `Group.run_group` | A whole group as one child of another: a supervision tree |
+| `Group.run_pool` | A whole pool as one child of a group |
 | `Pool` | Many actors of one kind on a fixed number of threads, with timers (`send_after`) |
 | `Group.next_crash`, `Pool.next_crash` | Who crashed, when, why and what followed: the latest 256, for a whole tree of groups |
 
@@ -97,7 +98,7 @@ device: Exit.Shutdown { restarts: 3 }, with 1 poll not fired
 | ring | 10000 | does not fit | 3699 |
 
 - **backlog**: everything is queued up front. The pool costs about twice as much per message (a little more with one actor).
-- **spread**: one sender, actors that keep falling asleep. Both spend their time waking threads.
+- **spread**: one sender, actors that keep falling asleep. Both spend their time waking threads. These numbers can differ by a factor of two from run to run.
 - **ring**: one message goes from actor to actor. The pool is about six times faster from 8 actors on, because no thread has to be woken for each hop. With 2 actors it is far slower.
 
 So the pool is for having many actors, not for speed. Use `run` for a few.
