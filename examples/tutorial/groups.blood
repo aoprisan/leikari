@@ -1,0 +1,66 @@
+/// Tutorial 5: three children, one crash, three strategies.
+namespace leikari_examples.tutorial.groups
+
+const MS: u64 = 1000000
+
+enum Msg { Add, Boom, Get { to: std.sync.Sink<u64> } }
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+fn child(g: leikari.Group, number: u64, mailbox: std.sync.Channel<Msg>) -> leikari.Exit needs { std.sys.Clock } {
+    g.run(number, mailbox, { => 0u64 }, { (mut n: u64, move m: Msg) -> leikari.Step =>
+        match move m {
+            .Add => { n = n + 1 },
+            .Boom => { return leikari.Step.Crash { reason: "boom" } },
+            .Get { to } => leikari.answer(move to, n),
+        }
+        leikari.Step.Continue
+    })
+}
+
+fn drop_unread(move m: Msg) { match move m { .Add | .Boom => {}, .Get { to } => std.sync.Sink.release(move to) } }
+
+/// Sends without an answer. What could not be sent may hold a reply handle, so it is dropped properly.
+fn tell(mailbox: std.sync.Channel<Msg>, move m: Msg) {
+    match move mailbox.send(move m) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => drop_unread(move item) }
+}
+
+fn get(mailbox: std.sync.Channel<Msg>) -> u64 {
+    match move leikari.ask(mailbox, 2000 * MS, { (move to: std.sync.Sink<u64>) -> Msg => Msg.Get { to: move to } }) {
+        .Ok(n) => n,
+        .Err(.Undelivered { msg } | .Full { msg }) => { drop_unread(move msg); 999 },
+        .Err(.NoReply | .Timeout) => 999,
+    }
+}
+
+/// Every child counts to 1, then child 1 crashes.
+fn crash_the_middle(strategy: leikari.Strategy) needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let g = leikari.Group.new(strategy, .{}, 3)
+    let boxes: Vec<std.sync.Channel<Msg>> = [std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8)]
+    scope {
+        let a = fork { child(g, 0, boxes[0]) }
+        let b = fork { child(g, 1, boxes[1]) }
+        let c = fork { child(g, 2, boxes[2]) }
+        for i in 0u64..3 { tell(boxes[i], .Add) }
+        let before: Vec<u64> = [get(boxes[0]), get(boxes[1]), get(boxes[2])]
+        tell(boxes[1], .Boom)
+        // Once the crash is in the log, everybody concerned starts over before the next message.
+        while g.next_crash() is .None { std.sys.Clock.sleep(std.time.nanos(MS)) }
+        let after: Vec<u64> = [get(boxes[0]), get(boxes[1]), get(boxes[2])]
+        say("$strategy: $before, then $after")
+        g.shutdown()
+        let _ = std.tasks.Task.join_ok(move a)
+        let _ = std.tasks.Task.join_ok(move b)
+        let _ = std.tasks.Task.join_ok(move c)
+    }
+    leikari.Group.release(move g)
+    for box in move boxes { std.sync.Channel.close_drain(move box) { move m => drop_unread(move m) } }
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        crash_the_middle(.OneForOne)
+        crash_the_middle(.OneForAll)
+        crash_the_middle(.RestForOne)
+    }
+}

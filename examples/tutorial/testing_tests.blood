@@ -1,0 +1,35 @@
+/// Tutorial 9: the same schedule every time.
+namespace leikari_examples.tutorial.testing_tests
+
+const MS: u64 = 1000000
+
+@derive(Copy)
+enum Msg { Add(u64), Boom }
+
+@tag("vm")
+test "a crash loses the total, and the backoff is on the simulated clock" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let mailbox = std.sync.Channel.new<Msg>(8)
+        let totals = std.sync.Channel.new<u64>(8)
+        let from = std.sys.Clock.now()
+        let exit = scope {
+            let actor = fork {
+                leikari.run(mailbox, .{ backoff_ns: 60000 * MS }, { => 0u64 }, { (mut n: u64, move m: Msg) -> leikari.Step =>
+                    match m {
+                        .Add(k) => { n = n + k; let _ = totals.send(n); leikari.Step.Continue },
+                        .Boom => leikari.Step.Crash { reason: "boom" },
+                    }
+                })
+            }
+            for m in [Msg.Add(5), .Boom, .Add(1)] { let _ = mailbox.send(m) }
+            std.sync.Channel.close(mailbox)
+            std.tasks.Task.join_ok(move actor)
+        }
+        // A whole minute of backoff, in no time at all.
+        assert std.sys.Clock.now() - from == 60000 * MS
+        assert exit == .Closed { restarts: 1 }
+        std.sync.Channel.release(move mailbox)
+        assert std.sync.Channel.into_vec(move totals) == [5, 1]
+    }
+}

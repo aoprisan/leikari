@@ -1,0 +1,54 @@
+/// Tutorial 7: a thousand actors on four threads.
+namespace leikari_examples.tutorial.pools
+
+const MS: u64 = 1000000
+
+@derive(Copy, Show)
+enum Msg { Add(u64), Boom }
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        // 1000 actors, room for 8 messages each, at most 16 messages per turn.
+        let pool = leikari.Pool.new<u64, Msg>(1000, 8, 16, .{ max_restarts: 0 })
+        let handled = std.sync.Atomic.new(0u64)
+        scope {
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..4 {
+                workers.push_linear(fork {
+                    pool.work({ (_actor: u64) -> u64 => 0u64 }, { (_actor: u64, mut n: u64, move m: Msg) -> leikari.Step =>
+                        match m {
+                            .Add(k) => { n = n + k; let _ = handled.fetch_add(1, .Relaxed); leikari.Step.Continue },
+                            .Boom => leikari.Step.Crash { reason: "boom" },
+                        }
+                    })
+                })
+            }
+            for actor in 0u64..1000 { for k in 0u64..3 { let _ = pool.send(actor, .Add(k)) } }
+
+            // Actor 7 gives up at its first crash. A restart brings it back.
+            let _ = pool.send(7, .Boom)
+            loop {
+                if pool.next_crash() is .Some(c) { say("actor ${c.path}: ${c.verdict}"); break }
+                std.sys.Clock.sleep(std.time.nanos(MS))
+                continue()
+            }
+            let _ = pool.restart(7)
+            say("actor 7 takes mail: ${pool.try_send(7, .Add(1)) is .Ok(_)}")
+
+            // Actor 8 is not needed any more.
+            let _ = pool.stop(8)
+            say("actor 8 takes mail: ${pool.try_send(8, .Add(1)) is .Ok(_)}")
+
+            pool.close()
+            for w in move workers { std.tasks.Task.join_ok(move w) }
+        }
+        let reports = leikari.Pool.finish(move pool)
+        say("7: ${reports[7].exit}")
+        say("9: ${reports[9].exit}")
+        // Actor 8 may have been stopped before it was through. What it left is in its report.
+        let returned = reports[8].left.len()
+        say("handled or returned: ${std.sync.Atomic.into_inner(move handled) + returned} of 3001")
+    }
+}

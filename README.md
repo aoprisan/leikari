@@ -18,6 +18,12 @@ The name: Icelandic for "actor" or "player".
 - **Timers in a `Pool` can be about 5 ms late**, and later while all workers are busy. They are never early.
 - **A blocked handler in a `Pool` holds a worker.** Enough of them stop the pool.
 
+## Learn it
+
+- [Tutorial](docs/README.md#tutorial): nine short lessons, each with a program you can run
+- [Visual guide](docs/visual/index.html): crash actors in the browser and see what the others do (download the file and open it)
+- [Reference](docs/reference.md): every public call, and the usual mistakes
+
 ## A first actor
 
 ```blood
@@ -112,6 +118,7 @@ So the pool is for having many actors, not for speed. Use `run` for a few.
 
 ```sh
 just ci          # check and test
+just docs        # the tutorial's code and output against the real programs
 just seeds 500   # every schedule test under 500 interleavings
 ```
 

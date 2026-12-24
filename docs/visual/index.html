@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Leikari visual guide</title>
+<meta name="claude:search" content="An interactive visual guide to leikari, a library of supervised actors for the Blood language. Crash, restart and stop three players on a red theatre stage, tune a restart policy on a timeline, see how a question can fail, watch a failure climb a tree, and block the workers of a pool. An explorable explanation of actor supervision.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@400;500;700&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1d0a0e);--ink:light-dark(#24090f,#fbeeee);--soft:light-dark(#6d4a51,#d3adb3);--line:light-dark(#e3cfd2,#56303a);--red:#a5132d;--deep:#6f0a1c;--sun:#ffc93c;--pale:light-dark(#fbeef0,#33141b);--mark:light-dark(#a5132d,#ff8b9a)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 "Familjen Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,60px) max(5vw,16px)}.in{max-width:1180px;margin:auto}
+h1{font-size:clamp(32px,5vw,50px);line-height:1.05;margin:0 0 10px}h2{font-size:clamp(26px,3.4vw,36px);line-height:1.1;margin:0 0 10px}
+p{max-width:68ch;margin:0 0 14px}pre,.scroll{overflow-x:auto}
+pre{background:var(--pale);padding:14px 16px;margin:18px 0 0;font:14px/1.5 ui-monospace,Menlo,Consolas,monospace;border-radius:6px}
+code{font:.92em ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+button{font:inherit;font-weight:500;font-size:16px;line-height:1.2;min-height:44px;padding:8px 14px;border:2px solid currentColor;background:none;color:inherit;border-radius:6px;cursor:pointer}
+button:hover:not(:disabled){background:color-mix(in srgb,currentColor 14%,transparent)}button:disabled{opacity:.4;cursor:default}
+button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+:focus-visible{outline:3px solid var(--sun);outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.stage{background:linear-gradient(#a5132d,#8a0e24);color:#fff}.stage p{color:#ffe4e6}
+.stage button[aria-pressed=true]{background:#fff;color:var(--deep);border-color:#fff}
+.play{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:20px;background:#4d0613;border-radius:10px 10px 0 0;overflow:hidden}
+.play>div{padding:0 10px 16px;text-align:center;border-left:2px solid #6f0a1c}.play>div:first-child{border:0}
+.play svg{display:block;width:100%;height:auto;max-height:230px}
+.play b{font-size:18px}.play .st{min-height:26px;font-size:15px;color:#ffd9de}
+.box{display:flex;gap:4px;justify-content:center;flex-wrap:wrap;min-height:32px;margin:6px 0 10px}
+.box i{font-style:normal;font-size:14px;line-height:1;padding:7px 8px;background:#fff;color:#24090f;border-radius:4px}.box i.x{background:#24090f;color:#fff}
+.play .row{justify-content:center;gap:6px}.play button{padding:8px 10px;font-size:15px}
+.boards{background:var(--sun);color:#24090f;padding:14px 16px;border-radius:0 0 10px 10px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.5fr);gap:20px}
+.pips{display:flex;gap:6px;margin:6px 0}.pips i{width:34px;height:14px;border:2px solid #24090f;border-radius:3px}.pips i.on{background:var(--red)}
+.boards ol{list-style:none;margin:0;padding:0;font-size:15px;height:124px;overflow:auto}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:clamp(20px,4vw,56px);align-items:start}
+label{display:block;margin:0 0 12px}label span{float:right;font-weight:700}input[type=range]{width:100%;height:32px;accent-color:var(--red);display:block}
+.tl{display:grid;gap:5px}.tl div{display:flex;height:24px;align-items:center;font-size:14px}.tl u{height:100%;display:block}
+.tl u.r{background:var(--mark)}.tl u.w{background:repeating-linear-gradient(135deg,var(--line) 0 5px,transparent 5px 10px)}.tl s{text-decoration:none;padding-left:8px;white-space:nowrap}
+.say{font-size:clamp(20px,2.4vw,26px);line-height:1.25;font-weight:700;margin:0 0 16px;max-width:none}
+.key{font-size:14px;color:var(--soft);margin-top:12px}
+.tint{background:var(--pale)}.tint pre{background:var(--bg)}
+svg.d{display:block;width:100%;height:auto;max-width:720px;color:var(--ink)}svg.d text{font:15px "Familjen Grotesk",system-ui,sans-serif;fill:currentColor}
+.house{display:grid;grid-template-columns:repeat(30,minmax(0,1fr));gap:4px;margin:18px 0}
+.house i{aspect-ratio:1;border-radius:50% 50% 25% 25%;background:var(--line)}.house i.q{background:var(--sun)}.house i.b{background:var(--mark)}.house i.k{background:var(--ink)}
+.wk{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.wk div{border:2px solid var(--ink);border-radius:6px;padding:8px 10px;font-size:15px;min-height:64px}.wk b{display:block}.wk .k{background:var(--ink);color:var(--bg)}
+.less{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px 28px;margin-top:12px}.less a{color:#fff;padding:10px 0;border-bottom:1px solid #ffffff55;text-decoration-thickness:1px;text-underline-offset:4px}
+@media(max-width:760px){.two>div:has(svg.d){overflow-x:auto}svg.d{min-width:520px}.two,.boards{grid-template-columns:minmax(0,1fr)}.less{grid-template-columns:minmax(0,1fr)}.house{grid-template-columns:repeat(20,minmax(0,1fr))}.play>div{padding:0 5px 12px}.play .row{flex-direction:column;align-items:stretch}.wk{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style></head><body>
+<section class="band stage"><div class="in">
+<h1>Crash an actor and see who else has to start over</h1>
+<p>Leikari is Icelandic for a player on a stage. Here are three in one group. Each counts its messages. A crash wipes the count, and the strategy says whose.</p>
+<div class="row" id="strat" role="group" aria-label="Strategy"></div>
+<p id="stratsay" style="margin:12px 0 0"></p>
+<div class="play" id="play"></div>
+<div class="boards"><div><b>Restarts in the last 20 seconds</b><div class="pips" id="pips"></div><div id="limit"></div>
+<div class="row" style="margin-top:10px"><button id="down">Shut down</button><button id="again">Start again</button></div></div>
+<ol id="log" aria-live="polite" aria-label="What happened"></ol></div>
+<p style="margin:14px 0 0;font-size:15px">Slowed down: a message takes 0.7 s here. The limit is three restarts in 20 s; the library's default window is 5 s.</p>
+</div></section>
+
+<section class="band"><div class="in">
+<h2>A policy decides how long to keep trying</h2>
+<p>The wait doubles with each crash in a row, up to a cap. Too many restarts within the window, and the actor gives up. Set how long the actor lives before it crashes again, and see what your policy makes of it.</p>
+<div class="two"><div id="sl"></div><div><p class="say" id="polsay"></p><div class="tl" id="tl"></div><div class="key">Solid: running until it crashes. Striped: waiting. Each row is one life.</div></div></div>
+<pre id="polcode"></pre>
+</div></section>
+
+<section class="band tint"><div class="in">
+<h2>A question can fail in four ways, and they are not the same</h2>
+<p><code>ask</code> sends a message with a reply handle in it and waits, up to one deadline. What matters after a failure is whether the actor saw the question.</p>
+<div class="row" id="askb" role="group" aria-label="Outcome"></div>
+<div class="two" style="margin-top:20px"><div><p class="say" id="asksay"></p><p id="askmore"></p></div><div><svg class="d" id="asksvg" viewBox="0 0 640 270" role="img"></svg></div></div>
+<pre>leikari.ask(mailbox, 1000 * MS, { (move to: std.sync.Sink&lt;u64>) -> Msg => Msg.Get { to: move to } })</pre>
+</div></section>
+
+<section class="band"><div class="in">
+<h2>In a tree, a failure climbs only as far as it has to</h2>
+<p>A child of a group can be a whole group. When that one gives up, it counts as a single crash one level up.</p>
+<div class="two"><div><p class="say" id="treesay"></p><p id="treemore"></p><div class="row"><button id="treenext"></button></div></div><div><svg class="d" id="treesvg" viewBox="0 0 640 330" role="img"></svg></div></div>
+<pre>plant.run_group(1, .OneForAll, .{ max_restarts: 0 }, 2, { (line: leikari.Group) -> () => .. })</pre>
+</div></section>
+
+<section class="band tint"><div class="in">
+<h2>A pool seats many actors and hires few workers</h2>
+<p>Here are 120 actors and four workers. Actors with mail wait in line, and a worker handles one after the other. That works as long as no handler blocks.</p>
+<div class="row"><button id="mail">Send 60 messages</button><button id="block">Send one that blocks for 8 s</button></div>
+<div class="house" id="house" role="img" aria-label="120 actors: with mail, at work, or blocked"></div>
+<p class="say" id="poolsay" aria-live="polite"></p>
+<div class="wk" id="wk"></div>
+<pre>let pool = leikari.Pool.new&lt;S, Msg>(120, 8, 16, .{})   // actors, room for messages, messages per turn</pre>
+</div></section>
+
+<section class="band stage"><div class="in">
+<h2>Now write one</h2>
+<p>Nine short lessons, each with a program you can run. Read the limits first: this is experimental, and a trap still ends the whole process.</p>
+<div class="less" id="less"></div>
+</div></section>
+<script>
+{
+const $=i=>document.getElementById(i),MAX=3,WIN=20000,GAP=700;
+// ---- the stage: the rules of group.blood, slowed down ----
+const S={OneForOne:['One for one','Only the one that crashed starts over.',(c,o)=>c===o],OneForAll:['One for all','Everybody starts over.',()=>true],RestForOne:['Rest for one','The one that crashed starts over, and those after it, which may depend on it.',(c,o)=>o>=c]};
+let strat='RestForOne',kids,times,stopping,log=[];
+const note=t=>{log.unshift(t);log.length=Math.min(log.length,40);$('log').innerHTML=log.map(x=>`<li>${x}</li>`).join('')};
+const kid=n=>({on:true,n,box:[],out:false,leave:false,wait:0,mood:'ready',say:'waiting for a message'});
+const open=()=>{kids=[kid(4),kid(2),kid(3)];times=[];stopping=false;log=[];note('Three players, each with a count of their own.')};
+const outdate=c=>kids.forEach((k,o)=>{if(k.on&&S[strat][2](c,o))k.out=true});
+const fresh=(k,i)=>{k.n=0;k.out=false;k.mood='fresh';k.say='fresh state';note(`Player ${i} starts over with 0.`)};
+const mayLeave=i=>kids[i].leave||(stopping&&!kids.some((k,o)=>o>i&&k.on));
+const end=(k,i,why)=>{k.on=false;k.out=k.leave=false;k.wait=0;k.mood='gone';k.say=why;note(`Player ${i} ended: ${why}.`+(k.box.length?` ${k.box.length} unread stay in the mailbox.`:''))};
+const recent=()=>times=times.filter(t=>Date.now()-t<WIN);
+function beat(){
+  kids.forEach((k,i)=>{
+    if(!k.on)return;
+    if(k.wait){if(mayLeave(i))return end(k,i,'Shutdown');if(--k.wait===0)fresh(k,i);return}
+    if(k.out&&!stopping&&!k.leave)return fresh(k,i);
+    if(mayLeave(i))return end(k,i,'Shutdown');
+    const m=k.box.shift();
+    if(!m){if(k.mood!=='fresh'||k.idle++>1){k.mood='ready';k.say='waiting for a message';k.idle=0}return}
+    if(k.out)fresh(k,i);
+    k.idle=0;
+    if(m==='+1'){k.n++;k.mood='ready';k.say='counted one';return}
+    if(stopping||k.leave)return end(k,i,'Shutdown');
+    recent();
+    if(times.length>=MAX){end(k,i,'GaveUp');stopping=true;note('One crash too many: the whole group shuts down, last one first.');return}
+    times.push(Date.now());note(`Player ${i} crashed. The message is gone.`);outdate(i);k.out=false;k.wait=2;k.mood='crash';k.say='crashed, waits a moment';
+  });draw()}
+const face={ready:'<circle cx="92" cy="72" r="4"/><circle cx="108" cy="72" r="4"/><path d="M90 86q10 8 20 0" fill="none" stroke="#24090f" stroke-width="3"/>',fresh:'<circle cx="92" cy="72" r="5"/><circle cx="108" cy="72" r="5"/><circle cx="100" cy="88" r="5"/>',crash:'<path d="M87 67l9 9m0-9l-9 9M104 67l9 9m0-9l-9 9M90 92q10-9 20 0" fill="none" stroke="#24090f" stroke-width="3"/>'};
+const figure=(k,i)=>{const c=['#ff8b9a','#7fd1c7','#fff1cf'][i],lit=k.on?(k.mood==='crash'?'#7d1022':'#c9384f'):'#3a040d';
+  return `<svg viewBox="0 0 200 205" role="img" aria-label="Player ${i}, count ${k.on?k.n:'none'}"><path d="M78 0h44l58 190H20z" fill="${lit}"/><ellipse cx="100" cy="190" rx="80" ry="12" fill="${k.on?'#ffc93c':'#5c0a18'}"/>`+(k.on?`<g transform="${k.mood==='crash'?'rotate(-14 100 190)':''}"><path d="M62 188q-4-86 38-86t38 86z" fill="${c}"/><path d="M118 107q22 20 20 81h-22z" fill="#24090f" opacity=".16"/><circle cx="100" cy="76" r="27" fill="#ffe0c9"/><path d="M73 72q4-32 32-30 24 2 22 28-14-14-32-10-10 2-22 12z" fill="#24090f"/><g fill="#24090f">${face[k.mood]||face.ready}</g><text x="100" y="164" text-anchor="middle" font-size="40" font-weight="700" fill="#24090f">${k.n}</text></g>`:`<text x="100" y="120" text-anchor="middle" font-size="17" fill="#ffb9c2">empty place</text>`)+'</svg>'};
+let last='';
+function draw(){
+  recent();
+  $('pips').innerHTML=[0,1,2].map(i=>`<i class="${i<times.length?'on':''}"></i>`).join('');
+  $('limit').textContent=stopping?'The group is shutting down or has ended.':times.length>=MAX?'The next crash ends the group.':`${MAX-times.length} more allowed, for all three together.`;
+  $('down').disabled=stopping;
+  const f=JSON.stringify([kids,stopping]);if(f===last)return;last=f;
+  kids.forEach((k,i)=>{const e=$('k'+i);
+    e.querySelector('.fig').innerHTML=figure(k,i);e.querySelector('.st').textContent=k.leave&&k.on?'asked to stop':k.say;
+    e.querySelector('.box').innerHTML=k.box.map(m=>`<i class="${m==='+1'?'':'x'}">${m}</i>`).join('');
+    e.querySelectorAll('button').forEach(b=>{const a=b.dataset.a;b.hidden=(a==='start')===k.on;b.disabled=stopping||(k.leave&&a!=='start')})})}
+$('play').innerHTML=[0,1,2].map(i=>`<div id="k${i}"><div class="fig"></div><b>Player ${i}</b><div class="st"></div><div class="box" aria-label="Mailbox"></div><div class="row">${[['+1','Message'],['boom','Crash'],['restart','Restart'],['stop','Stop'],['start','Start a new one']].map(([a,t])=>`<button data-i="${i}" data-a="${a}">${t}</button>`).join('')}</div></div>`).join('');
+$('play').onclick=e=>{const b=e.target.closest('button');if(!b)return;const i=+b.dataset.i,k=kids[i],a=b.dataset.a;
+  if(a==='+1'||a==='boom'){if(k.box.length<6)k.box.push(a);else note(`The mailbox of player ${i} is full.`)}
+  if(a==='restart'){outdate(i);note(`You restart player ${i}. That is no crash and does not count.`)}
+  if(a==='stop'){k.leave=true;note(`You stop player ${i}. The others go on.`)}
+  if(a==='start'){const box=k.box;kids[i]=kid(0);kids[i].box=box;note(`A new player ${i} takes the free place${box.length?', and the mail left there':''}.`)}
+  draw()};
+$('strat').innerHTML=Object.keys(S).map(k=>`<button data-k="${k}">${S[k][0]}</button>`).join('');
+const pick=k=>{strat=k;$('strat').querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.k===k));$('stratsay').textContent=S[k][1]};
+$('strat').onclick=e=>{const b=e.target.closest('button');if(b)pick(b.dataset.k)};
+$('down').onclick=()=>{stopping=true;note('Shutdown, last one first. What is unread stays in the mailboxes.');draw()};
+$('again').onclick=()=>{open();draw()};
+pick(strat);open();kids[1].box=['+1','boom','+1'];draw();setInterval(beat,GAP);
+
+// ---- the policy: Policy.delay and Restarts.crash ----
+const F=[['max','Restarts allowed',0,8,1,4,v=>v],['win','Window',1,60,1,10,v=>v+' s'],['back','First wait',0,2000,50,200,v=>v+' ms'],['cap','Longest wait',0,20,.5,5,v=>v+' s'],['life','Lives for',0,20,.1,.5,v=>v+' s']];
+$('sl').innerHTML=F.map(([k,t,a,b,s,v])=>`<label for="p-${k}">${t}<span id="o-${k}"></span><input type="range" id="p-${k}" min="${a}" max="${b}" step="${s}" value="${v}"></label>`).join('');
+const secs=x=>x<1000?Math.round(x)+' ms':+(x/1000).toFixed(1)+' s';
+function policy(){
+  const v={};F.forEach(([k,,,,,,f])=>{v[k]=+$('p-'+k).value;$('o-'+k).textContent=f(v[k])});
+  const win=v.win*1000,life=v.life*1000,cap=Math.max(v.back,v.cap*1000);
+  let t=0,hist=[],streak=0,resumed=0,rows=[],gone=false;
+  while(rows.length<12){t+=life;hist=hist.filter(x=>t-x<win);
+    if(hist.length>=v.max){gone=true;rows.push([life,0,'gives up']);break}
+    hist.push(t);if(t-resumed>=win)streak=0;
+    let w=v.back;for(let i=0;i<streak&&w&&w<cap;i++)w=Math.min(cap,w*2);
+    streak++;rows.push([life,w,'waits '+secs(w)]);t+=w;resumed=t}
+  const top=Math.max(...rows.map(r=>r[0]+r[1]),1);
+  $('tl').innerHTML=rows.map(r=>`<div><u class="r" style="width:${Math.max(.8,r[0]/top*68)}%"></u><u class="w" style="width:${r[1]/top*68}%"></u><s>${r[2]}</s></div>`).join('');
+  $('polsay').textContent=gone?`Gives up at crash ${rows.length}, after ${secs(t)}.`:'Still trying after 12 crashes. At this pace it never gives up.';
+  $('polcode').textContent=`let policy: leikari.Policy = .{ max_restarts: ${v.max}, window_ns: ${win} * MS, backoff_ns: ${v.back} * MS, max_backoff_ns: ${v.cap*1000} * MS }`}
+$('sl').oninput=policy;policy();
+
+// ---- asking ----
+const A={
+ Answer:['The answer came in time','The actor used the handle up with answer(to, value). A handler that forgets the handle does not compile.',[[60,'c','a','Get + handle'],[130,'a','c','23']]],
+ Full:['Full: it never saw the question','There was no room in the mailbox until the deadline. Asking again is safe. You get the message back.',[[60,'c','m','no room'],[110,'c','m','no room'],[160,'c','m','no room']],1],
+ Undelivered:['Undelivered: it never saw the question','The mailbox is closed, so nobody will ever read it. You get the message back at once.',[[60,'c','m','closed']]],
+ NoReply:['No reply: it dropped the question','The handler released the handle without an answer, for example because it crashed. You learn of it at once.',[[60,'c','a','Get + handle'],[120,'a','c','handle released']]],
+ Timeout:['Timeout: nobody knows','The actor may be at it right now, and the answer comes too late. Ask again only if doing it twice does no harm.',[[60,'c','a','Get + handle'],[225,'a','x','too late']],1]};
+$('askb').innerHTML=Object.keys(A).map(k=>`<button data-k="${k}">${k}</button>`).join('');
+function asked(k){const [t,m,arrows,dead]=A[k],x={c:70,a:570,m:380,x:90};
+  $('askb').querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.k===k));$('asksay').textContent=t;$('askmore').textContent=m;
+  $('asksvg').setAttribute('aria-label',t);
+  $('asksvg').innerHTML=`<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs><text x="70" y="22" text-anchor="middle" font-weight="700">Caller</text><text x="570" y="22" text-anchor="middle" font-weight="700">Actor</text><path d="M70 34V256M570 34V256" stroke="currentColor" stroke-width="2"/>`+
+  (arrows.some(a=>a[2]==='m')?'<rect x="384" y="40" width="76" height="142" rx="4" fill="none" stroke="currentColor" stroke-width="2"/><text x="422" y="202" text-anchor="middle">Mailbox</text>':'')+
+  arrows.map(([y,f,g,l])=>`<line x1="${x[f]+(x[f]<x[g]?4:-4)}" y1="${y}" x2="${x[g]+(x[f]<x[g]?-5:5)}" y2="${y}" stroke="currentColor" stroke-width="2.5" marker-end="url(#ar)" ${g==='x'?'stroke-dasharray="6 5"':''}/><text x="${(x[f]+x[g])/2}" y="${y-9}" text-anchor="middle">${l}</text>`).join('')+
+  (dead?`<path d="M20 196H330" stroke="var(--mark)" stroke-width="4"/><text x="84" y="188" style="fill:var(--mark);font-weight:700">deadline</text>`:'')}
+$('askb').onclick=e=>{const b=e.target.closest('button');if(b)asked(b.dataset.k)};asked('Timeout');
+
+// ---- the tree ----
+const T=[['Everything runs','The plant allows three restarts. The line allows none.','Crash the sensor',{}],
+ ['The sensor crashes','That is one crash more than the line allows. The motor belongs to the same line.','And then?',{s:1}],
+ ['The line gives up','It ends as a whole, last child first. One level up this is one crash of child 1.','And then?',{l:1,s:2,m:2}],
+ ['The plant starts the line anew','A new group with a clean history, and new state for both children. The store never noticed.','Back to the start',{l:3,s:3,m:3}]];
+let ti=0;
+function tree(){const [t,m,b,c]=T[ti];$('treesay').textContent=t;$('treemore').textContent=m;$('treenext').textContent=b;$('treesvg').setAttribute('aria-label',t+'. '+m);
+  const node=(x,y,w,a,d,s)=>{const f=['var(--bg)','var(--red)','var(--line)','var(--sun)'][s||0],k=['currentColor','#fff','currentColor','#24090f'][s||0];
+    return `<rect x="${x-w/2}" y="${y}" width="${w}" height="62" rx="6" fill="${f}" stroke="currentColor" stroke-width="2"/><text x="${x}" y="${y+26}" text-anchor="middle" style="fill:${k};font-weight:700">${a}</text><text x="${x}" y="${y+47}" text-anchor="middle" style="fill:${k}">${d}</text>`};
+  $('treesvg').innerHTML='<path d="M320 72V104M150 134V104H450V134M450 196V228M330 258V228H550V258" fill="none" stroke="currentColor" stroke-width="2"/>'+node(320,10,230,'plant','one for one, 3 restarts')+node(150,134,150,'0: store','runs')+node(450,134,230,'1: line',['one for all, 0 restarts','gave up','','new, clean history'][c.l||0],c.l)+node(330,258,180,'1, 0: sensor',['runs','crashed','ended','fresh state'][c.s||0],c.s)+node(550,258,150,'1, 1: motor',['runs','','ended','fresh state'][c.m||0],c.m)}
+$('treenext').onclick=()=>{ti=(ti+1)%T.length;tree()};tree();
+
+// ---- the pool: mailboxes, one line, four workers ----
+const N=120,box=Array.from({length:N},()=>[]),line=[],inl=new Set,W=[null,null,null,null];
+$('house').innerHTML='<i></i>'.repeat(N);const seats=[...$('house').children];
+const post=(a,m)=>{box[a].push(m);if(!inl.has(a)){inl.add(a);line.push(a)}};
+const some=n=>{for(let i=0;i<n;i++)post(Math.random()*N|0,'m')};
+function work(){W.forEach((w,i)=>{if(w){if(w.m==='b'&&Date.now()<w.until)return;if(box[w.a].length)line.push(w.a);else inl.delete(w.a);W[i]=null}
+    if(line.length){const a=line.shift(),m=box[a].shift();W[i]={a,m,until:Date.now()+8000}}});seat()}
+function seat(){seats.forEach((e,a)=>e.className=box[a].length?'q':'');W.forEach(w=>{if(w)seats[w.a].className=w.m==='b'?'k':'b'});
+  const b=W.filter(w=>w&&w.m==='b').length;
+  $('wk').innerHTML=W.map((w,i)=>`<div class="${w&&w.m==='b'?'k':''}"><b>Worker ${i}</b>${!w?'idle':w.m==='b'?`blocked by actor ${w.a}, ${Math.max(0,Math.ceil((w.until-Date.now())/1000))} s`:`actor ${w.a}`}</div>`).join('');
+  $('poolsay').textContent=b===4?`All workers are blocked. ${line.length} actors wait, and nothing moves.`:line.length?`${line.length} in line, ${4-b} of 4 workers to serve them.`:b?`${b} of 4 workers blocked. The rest still cope.`:'Nobody in line.'}
+$('mail').onclick=()=>{some(60);seat()};$('block').onclick=()=>{const a=Math.random()*N|0;box[a].unshift('b');if(!inl.has(a)){inl.add(a);line.unshift(a)}seat()};
+some(60);work();setInterval(work,280);
+
+const G='https://github.com/aoprisan/leikari/blob/main/';
+$('less').innerHTML=[['1-first-actor','1. A first actor'],['2-crashes','2. Crashes and restarts'],['3-asking','3. Asking'],['4-timers','4. Timers and idle calls'],['5-groups','5. Groups'],['6-trees','6. Trees of groups'],['7-pools','7. Pools'],['8-watching','8. Watching and steering'],['9-testing','9. Testing']].map(([f,t])=>`<a href="${G}docs/tutorial/${f}.md">${t}</a>`).join('')+`<a href="${G}docs/reference.md">Reference</a><a href="${G}README.md#limits">Limits</a><a href="${G}docs/adr">Design decisions</a>`;
+}
+</script></body></html>
