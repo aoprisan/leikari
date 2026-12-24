@@ -12,7 +12,7 @@
 
 **`Shutdown`, not an `Exit` of its own.** What it means for the caller is the same: ended from outside, unread mail left behind.
 
-**Not done.** The number stays used, so a child cannot be started again under it. A group that has to add children later needs spare numbers.
+**Afterwards** the number is free for a new child, see ADR 15.
 
 **How.** One more mark in the `Roster`. Branches and pools ask it whether they may leave, as in a shutdown, so they needed no code of their own.
 

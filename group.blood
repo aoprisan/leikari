@@ -22,7 +22,7 @@ fn Strategy.restarts(s: Strategy, crashed: u64, other: u64) -> bool {
 }
 
 @derive(Copy, Eq, Hash)
-enum Seat { Empty, Running, Gone }
+enum Seat { Empty, Running }
 
 /// Everything a group decides, without locks or time of its own, so it can be model-checked.
 /// Children are numbered in start order: a child may depend on those with lower numbers.
@@ -52,15 +52,16 @@ fn Roster.new(strategy: Strategy, children: u64) -> Roster {
     Roster { strategy, seats, history: Restarts.new(), outdated, leaving, stopping: false, renewed: false }
 }
 
-/// Seats a child. False if the seat was used before.
+/// Seats a child that is new, whoever sat there before. False if the seat is taken.
 fn Roster.enter(mut r: Roster, child: u64) -> bool {
     if r.seats[child] != .Empty { return false }
     r.seats[child] = .Running
     r.outdated[child] = false
+    r.leaving[child] = false
     true
 }
 
-fn Roster.exit(mut r: Roster, child: u64) { r.seats[child] = .Gone }
+fn Roster.exit(mut r: Roster, child: u64) { r.seats[child] = .Empty }
 
 /// Shutdown runs in reverse: a child may go once every child after it has gone. One that was asked to
 /// end by itself waits for nobody.
@@ -212,7 +213,8 @@ pub fn Group.shutdown(g: Group) { g.roster.with { mut r => r.stopping = true } }
 /// - Queued messages and timers stay with the caller. To have them handled first, close the mailbox
 ///   instead.
 /// - A nested group ends whole, last child first. A pool ends as in a shutdown, see [[Group.run_pool]].
-/// - A crash or a [[Group.restart]] no longer restarts the child. Its number stays used.
+/// - A crash or a [[Group.restart]] no longer restarts the child. Once it has ended, its number is free:
+///   see [[Group.run]].
 /// - Nobody checks whether later children depend on this one.
 pub fn Group.stop(g: Group, child: u64) -> bool {
     g.follow()
@@ -283,7 +285,13 @@ fn Group.path_above(g: Group, path: Vec<u64>) -> Vec<u64> {
     longer
 }
 
-/// Runs child number `child` like [[run]]. Each number is good for one call: a second one traps.
+/// Runs child number `child` like [[run]].
+///
+/// Once a child has ended, its number is free, and another may start under it at any time while the
+/// scope is open, for example when a device is plugged in again. Join the old one first: two children
+/// with one number at the same time trap. The new one starts with fresh state and with whatever its
+/// mailbox holds. The group's crash history goes on, so this is no way around the restart limit. In a
+/// group that is shutting down it builds its state and then ends in its turn.
 pub fn Group.run<S, M: ?Discard + std.Portable>(
     g: Group,
     child: u64,

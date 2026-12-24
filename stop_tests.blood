@@ -155,3 +155,108 @@ test "a branch ends whole and in reverse, a pool leaves its mail, and a sibling 
         assert reports[1].exit == shut(0) && reports[1].left == [9u64]
     }
 }
+
+/// Child 1 is unplugged and plugged in again, twice, while child 0 goes on.
+fn plug_in_again() needs { std.sys.Clock, std.tasks.Tasks } {
+    let g = leikari.Group.new(.RestForOne, .{ max_restarts: 1 }, 2)
+    let a = std.sync.Channel.new<Msg>(8)
+    let b = std.sync.Channel.new<Msg>(8)
+    let log = std.sync.Channel.new<u64>(0)
+    let x = scope {
+        let ta = fork { count(g, 0, 0, a, log) }
+        for round in 1u64..=3 {
+            let tb = fork { count(g, 1, round, b, log) }
+            let _ = b.send(.Add(5))
+            nap(20)
+            assert g.stop(1)
+            assert std.tasks.Task.join_ok(move tb) == shut(0)
+            assert !g.stop(1) && !g.restart(1)
+            // Left for the next one, which knows nothing of the 5.
+            let _ = b.send(.Add(1))
+        }
+        let _ = a.send(.Add(3))
+        nap(20)
+        // The limit is the group's and outlives its children: the second crash is one too many.
+        let _ = a.send(.Boom)
+        nap(20)
+        let tb = fork { count(g, 1, 4, b, log) }
+        let _ = b.send(.Boom)
+        assert std.tasks.Task.join_ok(move tb) == .GaveUp { restarts: 0, reason: "boom" }
+        std.tasks.Task.join_ok(move ta)
+    }
+    leikari.Group.release(move g)
+    std.sync.Channel.release(move a)
+    std.sync.Channel.release(move b)
+    assert x == shut(1)
+    assert std.sync.Channel.into_vec(move log) == [1005, 2001, 2006, 3001, 3006, 3, 4001]
+}
+
+@tag("vm")
+test "a new child takes the number of one that ended" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { plug_in_again() }
+}
+
+@timeout(ms: 20000)
+test "on real threads: a new child takes the number of one that ended" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } { plug_in_again() }
+}
+
+@tag("vm")
+test "a pool and a branch that were stopped can run again, and no mail is lost" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForOne, .{}, 2)
+        let mailbox = std.sync.Channel.new<Msg>(8)
+        let p = leikari.Pool.new<u64, u64>(2, 8, 1, .{})
+        let log = std.sync.Channel.new<u64>(0)
+        let branches = std.sync.Channel.new<u64>(0)
+        scope {
+            for round in 0u64..3 {
+                let pool = fork {
+                    g.run_pool(0, p, 2, { (_a: u64) -> u64 => 0u64 }, { (a: u64, mut n: u64, move k: u64) -> leikari.Step =>
+                        nap(10)
+                        n = n + 1
+                        let _ = log.send(100 * a + 10 * k + n)
+                        leikari.Step.Continue
+                    })
+                }
+                let branch = fork {
+                    g.run_group(1, .OneForOne, .{}, 1, { (inner: leikari.Group) -> () => let _ = count(inner, 0, round, mailbox, branches) })
+                }
+                if round == 0 { for k in 0u64..6 { for to in 0u64..2 { assert p.try_send(to, k) is .Ok(_) } } }
+                let _ = mailbox.send(.Add(1))
+                // Two messages each: the second is in hand when the stop comes.
+                nap(15)
+                assert g.stop(0) && g.stop(1)
+                assert std.tasks.Task.join_ok(move pool) == shut(0)
+                assert std.tasks.Task.join_ok(move branch) == shut(0)
+            }
+        }
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move mailbox)
+        assert std.sync.Channel.into_vec(move branches) == [1, 1001, 2001]
+        let seen = std.sync.Channel.into_vec(move log)
+        seen.sort()
+        // In order for each actor, and each round starts counting anew.
+        assert seen == [1, 12, 21, 32, 41, 52, 101, 112, 121, 132, 141, 152]
+        for r in move leikari.Pool.finish(move p) {
+            let leikari.Report { exit, left, unfired } = move r
+            assert exit == shut(0) && left.is_empty() && unfired.is_empty()
+        }
+    }
+}
+
+test "a number is taken while its child runs and free before and after" {
+    let r = leikari.Roster.new(.OneForAll, 2)
+    assert r.enter(0) && !r.enter(0)
+    assert r.enter(1)
+    // Asked to end or not, it runs until it has ended.
+    assert r.stop(0) && !r.enter(0)
+    assert r.restart(1)
+    r.exit(0)
+    r.exit(1)
+    assert r.enter(0) && r.enter(1)
+    // Neither the stop nor the restart was meant for the new ones.
+    assert r.look(0, false) == .Go && r.look(1, false) == .Go
+}
