@@ -18,6 +18,8 @@ enum Mutant {
     LeavesTooEarly,
     /// Takes an inner group that gave up for one that finished.
     HidesFailure,
+    /// A stop of the branch alone does not get through to the inner group.
+    IgnoresStop,
 }
 
 @derive(Copy, Eq, Hash)
@@ -28,6 +30,8 @@ enum Act {
     Resume,
     /// A plain outer child crashes, ends by itself, or leaves in a shutdown.
     OuterCrash(u64), OuterFinish(u64), OuterLeave(u64),
+    /// Somebody asks for the branch alone to end.
+    StopBranch,
     Shutdown,
 }
 
@@ -48,6 +52,8 @@ struct World {
     needless: bool,
     missed: bool,
     wrong_order: bool,
+    /// Goes on though the branch was asked to end.
+    deaf: bool,
 }
 
 const INNER: u64 = 2
@@ -66,7 +72,10 @@ fn concerns(s: leikari.Strategy, crashed: u64) -> bool { s == .OneForAll || (s =
 
 fn follow(m: Tree, mut w: World) {
     if m.mutant == .FollowsOnce && w.inner.renewed { return }
+    let asked = w.outer.leaving[BRANCH]
+    if m.mutant == .IgnoresStop { w.outer.leaving[BRANCH] = false }
     w.inner.follow(mut w.outer, BRANCH)
+    w.outer.leaving[BRANCH] = asked
 }
 
 fn rebuild(mut w: World, child: u64) {
@@ -100,11 +109,11 @@ impl verify.Model<World, Act> for Tree {
         for child in 0u64..3 { let _ = outer.enter(child) }
         out.push(World {
             outer, inner: inner_group(), gave_up: false, old: [false, false], mailbox: [.None, .None], hand: [.None, .None],
-            owed: false, ended: false, stale: false, needless: false, missed: false, wrong_order: false,
+            owed: false, ended: false, stale: false, needless: false, missed: false, wrong_order: false, deaf: false,
         })
     }
     fn actions(m: Self, w: World, mut out: Vec<Act>) {
-        if w.ended || w.stale || w.needless { return }
+        if w.ended || w.stale || w.needless || w.deaf { return }
         for child in 0..INNER {
             out.push(.Look(child))
             out.push(.Take(child))
@@ -119,6 +128,7 @@ impl verify.Model<World, Act> for Tree {
             out.push(.OuterLeave(child))
         }
         out.push(.Resume)
+        out.push(.StopBranch)
         out.push(.Shutdown)
     }
     fn step(m: Self, w: World, a: Act) -> Option<World> {
@@ -127,6 +137,9 @@ impl verify.Model<World, Act> for Tree {
             .Shutdown => {
                 if w.outer.stopping { return .None }
                 next.outer.stopping = true
+            },
+            .StopBranch => {
+                if w.outer.leaving[BRANCH] || !next.outer.stop(BRANCH) { return .None }
             },
             .OuterFinish(c) => {
                 if w.outer.seats[c] != .Running { return .None }
@@ -168,7 +181,7 @@ impl verify.Model<World, Act> for Tree {
                         }
                     }
                     // Those after the branch may still need it, unless it ended by itself.
-                    if next.ended && w.owed && w.outer.seats[2] == .Running { next.wrong_order = true }
+                    if next.ended && w.owed && !w.outer.leaving[BRANCH] && w.outer.seats[2] == .Running { next.wrong_order = true }
                 }
             },
             .Send(c) => {
@@ -180,7 +193,8 @@ impl verify.Model<World, Act> for Tree {
                 if w.inner.seats[c] != .Running || w.hand[c].is_some() { return .None }
                 follow(m, mut next)
                 match next.inner.look(c, false) {
-                    .Go => {},
+                    // After the last inner child nobody is left to wait for.
+                    .Go => { next.deaf = w.outer.leaving[BRANCH] && c == INNER - 1 },
                     .Rebuild => rebuild(mut next, c),
                     .Leave => next.inner.exit(c),
                 }
@@ -219,6 +233,7 @@ impl verify.Model<World, Act> for Tree {
         if w.stale { broken.push(verify.FailureId.invariant("handle", .Custom("stale state"))) }
         if w.needless { broken.push(verify.FailureId.invariant("rebuild", .Custom("without a reason"))) }
         if w.missed { broken.push(verify.FailureId.invariant("resume", .Custom("restart missed"))) }
+        if w.deaf { broken.push(verify.FailureId.invariant("look", .Custom("stop ignored"))) }
         if w.wrong_order { broken.push(verify.FailureId.invariant("resume", .Custom("gone before a later child"))) }
     }
 }
@@ -229,7 +244,7 @@ impl verify.Named<Act> for Tree {
             .Look(c) => "look $c", .Take(c) => "take $c", .Handle(c) => "handle $c", .Crash(c) => "crash $c",
             .Finish(c) => "finish $c", .Send(c) => "send $c", .Resume => "resume",
             .OuterCrash(c) => "outer crash $c", .OuterFinish(c) => "outer finish $c",
-            .OuterLeave(c) => "outer leave $c", .Shutdown => "shutdown",
+            .OuterLeave(c) => "outer leave $c", .StopBranch => "stop branch", .Shutdown => "shutdown",
         }
     }
 }
@@ -254,6 +269,8 @@ test "model: broken nesting is caught for the right reason" {
             op: .Some("resume"), kind: .Some(.Custom("gone before a later child"))),
         verify.breaks("hides failure", explore(.OneForOne, .HidesFailure),
             op: .Some("resume"), kind: .Some(.Custom("restart missed"))),
+        verify.breaks("ignores a stop", explore(.OneForOne, .IgnoresStop),
+            op: .Some("look"), kind: .Some(.Custom("stop ignored"))),
     ])
 }
 

@@ -33,6 +33,8 @@ struct Roster {
     history: Restarts,
     /// Children that have to start over because of a sibling and have not yet done so.
     outdated: Vec<bool>,
+    /// Children asked to end while the others go on.
+    leaving: Vec<bool>,
     stopping: bool,
     /// Set in a nested group once the group above wants it to start over.
     renewed: bool,
@@ -41,11 +43,13 @@ struct Roster {
 fn Roster.new(strategy: Strategy, children: u64) -> Roster {
     let seats: Vec<Seat> = []
     let outdated: Vec<bool> = []
+    let leaving: Vec<bool> = []
     for _ in 0..children {
         seats.push(.Empty)
         outdated.push(false)
+        leaving.push(false)
     }
-    Roster { strategy, seats, history: Restarts.new(), outdated, stopping: false, renewed: false }
+    Roster { strategy, seats, history: Restarts.new(), outdated, leaving, stopping: false, renewed: false }
 }
 
 /// Seats a child. False if the seat was used before.
@@ -58,8 +62,10 @@ fn Roster.enter(mut r: Roster, child: u64) -> bool {
 
 fn Roster.exit(mut r: Roster, child: u64) { r.seats[child] = .Gone }
 
-/// Shutdown runs in reverse: a child may go once every child after it has gone.
+/// Shutdown runs in reverse: a child may go once every child after it has gone. One that was asked to
+/// end by itself waits for nobody.
 fn Roster.may_leave(r: Roster, child: u64) -> bool {
+    if r.leaving[child] { return true }
     if !r.stopping { return false }
     for later in child + 1..r.seats.len() {
         if r.seats[later] == .Running { return false }
@@ -68,9 +74,9 @@ fn Roster.may_leave(r: Roster, child: u64) -> bool {
 }
 
 /// What `child` has to do now. Rebuilding comes before leaving, so a message already in hand never
-/// meets stale state. Without one, a child of a group that shuts down builds no state just to drop it.
+/// meets stale state. Without one, a child that is about to end builds no state just to drop it.
 fn Roster.look(mut r: Roster, child: u64, in_hand: bool) -> Pulse {
-    if r.outdated[child] && (in_hand || !r.stopping) {
+    if r.outdated[child] && (in_hand || !r.ending(child)) {
         r.outdated[child] = false
         return .Rebuild
     }
@@ -78,9 +84,9 @@ fn Roster.look(mut r: Roster, child: u64, in_hand: bool) -> Pulse {
 }
 
 /// Rules on a crash of `child` at `now`. All children share one restart history. Giving up shuts the group
-/// down, and a group that is shutting down restarts nobody.
+/// down. A child that is about to end is not restarted.
 fn Roster.crash(mut r: Roster, child: u64, policy: Policy, now: u64) -> Ruling {
-    if r.stopping { return .Leave }
+    if r.ending(child) { return .Leave }
     match r.history.crash(policy, now) {
         .Some(wait_ns) => {
             r.outdate_with(child)
@@ -92,9 +98,18 @@ fn Roster.crash(mut r: Roster, child: u64, policy: Policy, now: u64) -> Ruling {
     }
 }
 
-/// Makes `child` start over on request. A group that is shutting down restarts nobody.
-fn Roster.restart(mut r: Roster, child: u64) -> bool {
+fn Roster.ending(r: Roster, child: u64) -> bool { r.stopping || r.leaving[child] }
+
+/// Lets `child` alone end. In a shutdown it ends anyway, and in its turn.
+fn Roster.stop(mut r: Roster, child: u64) -> bool {
     if r.stopping || r.seats[child] != .Running { return false }
+    r.leaving[child] = true
+    true
+}
+
+/// Makes `child` start over on request, unless it is about to end.
+fn Roster.restart(mut r: Roster, child: u64) -> bool {
+    if r.ending(child) || r.seats[child] != .Running { return false }
     r.outdate_with(child)
     true
 }
@@ -149,7 +164,7 @@ fn Roster.resume(mut r: Roster, seat: u64, renewed: bool) -> Pulse {
 ///   the old state. It does not wait for the backoff of the child that crashed, or for its `init`.
 /// - A child that ends on its own (`Stop`, or a closed mailbox) is not restarted and does not
 ///   affect the others.
-/// - [[Group.restart]] makes a child start over without a crash.
+/// - [[Group.restart]] makes a child start over without a crash, and [[Group.stop]] ends one alone.
 /// - [[Group.next_crash]] tells who crashed, when and why, and [[Group.busy]] who may be stuck.
 /// - A child can be a whole group, see [[Group.run_group]], or a [[Pool]], see [[Group.run_pool]].
 ///
@@ -188,9 +203,25 @@ pub fn Group.release(move g: Group) {
 /// Asks all children to end, last one first. Returns at once: the scope's end waits for them.
 pub fn Group.shutdown(g: Group) { g.roster.with { mut r => r.stopping = true } }
 
+/// Ends child number `child` alone, for example because its device was removed. The others go on, also
+/// under `OneForAll`. False if the child is not running, or the group is shutting down: then nothing
+/// happens, and a shutdown keeps its order.
+///
+/// - Returns at once. The child finishes what it is doing and ends with `Shutdown`. If it was waiting,
+///   it may still handle one message that arrives before it looks up.
+/// - Queued messages and timers stay with the caller. To have them handled first, close the mailbox
+///   instead.
+/// - A nested group ends whole, last child first. A pool ends as in a shutdown, see [[Group.run_pool]].
+/// - A crash or a [[Group.restart]] no longer restarts the child. Its number stays used.
+/// - Nobody checks whether later children depend on this one.
+pub fn Group.stop(g: Group, child: u64) -> bool {
+    g.follow()
+    g.roster.with { mut r => r.stop(child) }
+}
+
 /// Makes child number `child` start over with fresh state, for example after a change of configuration,
 /// and with it whoever the strategy would restart had it crashed. False if the child is not running or
-/// the group is shutting down: then nothing happens.
+/// about to end: then nothing happens.
 ///
 /// - Returns at once. Whatever is sent to these children afterwards meets rebuilt state. A handler that
 ///   is running finishes first, so this does not free a stuck one.
@@ -352,12 +383,12 @@ fn Group.branch(
         let inner = Group {
             roster: std.sync.Mutex.new(Roster.new(strategy, children)), policy,
             end: std.sync.Mutex.new(Option<Exit>.None), crashes: std.sync.Mutex.new(CrashLog.new()),
-        office: std.sync.Mutex.new(Office.new()), up: .Some(g), seat: child,
+            office: std.sync.Mutex.new(Office.new()), up: .Some(g), seat: child,
         }
         body(inner)
         let Group { roster, end, crashes, office, .. } = move inner
         let _ = std.sync.Mutex.into_inner(move crashes)
-    let _ = std.sync.Mutex.into_inner(move office)
+        let _ = std.sync.Mutex.into_inner(move office)
         let renewed = std.sync.Mutex.into_inner(move roster).renewed
         match move std.sync.Mutex.into_inner(move end) {
             .Some(.GaveUp { reason, .. }) => match g.crashed(child, std.sys.Clock.now(), reason) {

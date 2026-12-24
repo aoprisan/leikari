@@ -27,7 +27,7 @@ pub enum Exit {
     Cancelled { restarts: u64 },
     /// One crash more than the policy allows.
     GaveUp { restarts: u64, reason: str },
-    /// The actor's [[Group]] shut down.
+    /// The actor's [[Group]] shut down, or ended this child with [[Group.stop]].
     Shutdown { restarts: u64 },
 }
 
