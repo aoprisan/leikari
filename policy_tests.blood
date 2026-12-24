@@ -1,0 +1,238 @@
+namespace leikari.policy_tests
+
+/// Time in the model runs from 0 to here. Long enough for a window to pass twice.
+const HORIZON: u64 = 9
+/// How far the clock may have fallen behind real time.
+const MAX_BEHIND: u64 = 3
+/// Crashes after which a walk stops. More than any window can hold.
+const MAX_CRASHES: u64 = 6
+
+@derive(Copy, Eq)
+enum Mutant {
+    /// The library's own `Restarts`.
+    None,
+    /// Forgets a crash that lies in the clock's future.
+    ForgetsAfterStepBack,
+    /// Lets one restart too many through.
+    OffByOne,
+    /// Goes on after giving up.
+    Revives,
+}
+
+@derive(Copy, Eq, Hash)
+enum Act { Crash, Tick, StepBack }
+
+/// The library's history next to what really happened. `real` is true elapsed time; the clock the
+/// actor reads shows `BASE + real - behind`.
+@derive(Eq, Hash)
+struct World {
+    real: u64,
+    behind: u64,
+    history: leikari.Restarts,
+    /// What a mutant keeps instead of `history`.
+    fake: Vec<u64>,
+    /// Real time of every granted restart.
+    granted: Vec<u64>,
+    crashes: u64,
+    gave_up: bool,
+    /// Restarts granted after giving up.
+    revived: u64,
+}
+
+const BASE: u64 = 10
+
+@derive(Copy)
+struct Lifecycle { policy: leikari.Policy, mutant: Mutant }
+
+fn ruling(m: Lifecycle, mut w: World, now: u64) -> bool {
+    let p = m.policy
+    match m.mutant {
+        .None | .Revives => w.history.allow(p, now),
+        .ForgetsAfterStepBack => {
+            w.fake.retain { t => t <= now && now - t < p.window_ns }
+            if w.fake.len() >= p.max_restarts { return false }
+            w.fake.push(now)
+            true
+        },
+        .OffByOne => {
+            w.fake.retain { t => now <= t || now - t < p.window_ns }
+            if w.fake.len() > p.max_restarts { return false }
+            w.fake.push(now)
+            true
+        },
+    }
+}
+
+impl verify.Model<World, Act> for Lifecycle {
+    fn init(_m: Self, mut out: Vec<World>) {
+        out.push(World {
+            real: 0, behind: 0, history: leikari.Restarts.new(), fake: [], granted: [],
+            crashes: 0, gave_up: false, revived: 0,
+        })
+    }
+    fn actions(_m: Self, _w: World, mut out: Vec<Act>) {
+        out.push(.Crash)
+        out.push(.Tick)
+        out.push(.StepBack)
+    }
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        let next = w.clone()
+        match a {
+            .Tick => {
+                if w.real == HORIZON { return .None }
+                next.real = w.real + 1
+            },
+            .StepBack => {
+                if w.behind == MAX_BEHIND { return .None }
+                next.behind = w.behind + 1
+            },
+            .Crash => {
+                if w.crashes == MAX_CRASHES { return .None }
+                // An actor that gave up is gone, so it cannot crash again.
+                if w.gave_up && m.mutant != .Revives { return .None }
+                next.crashes = w.crashes + 1
+                if ruling(m, mut next, BASE + w.real - w.behind) {
+                    next.granted.push(w.real)
+                    if w.gave_up { next.revived = w.revived + 1 }
+                } else {
+                    next.gave_up = true
+                }
+            },
+        }
+        .Some(next)
+    }
+    fn check(m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        for from in w.granted {
+            let inside = w.granted.count { t => t >= from && t - from < m.policy.window_ns }
+            if inside > m.policy.max_restarts {
+                broken.push(verify.FailureId.invariant("restart", .Custom("too many in a window")))
+                break
+            }
+        }
+        if w.revived > 0 {
+            broken.push(verify.FailureId.invariant("restart", .Custom("after giving up")))
+        }
+    }
+}
+
+impl verify.Named<Act> for Lifecycle {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a { .Crash => "crash", .Tick => "tick", .StepBack => "step back" }
+    }
+}
+
+fn explore(mutant: Mutant, max_restarts: u64, window_ns: u64) -> verify.Proof<Act> {
+    verify.spec<Lifecycle, World, Act>(Lifecycle { policy: .{ max_restarts, window_ns }, mutant })
+        .try_explore(.{ name: "restarts" }).verdict
+}
+
+test "model: no window holds more restarts than allowed, and giving up is final" {
+    for max_restarts in 0u64..=3 {
+        for window_ns in [1u64, 3, 4] {
+            explore(.None, max_restarts, window_ns).assert_proved()
+        }
+    }
+}
+
+test "model: broken variants are caught for the right reason" {
+    verify.assert_all_break([
+        verify.breaks("forgets after a step back", explore(.ForgetsAfterStepBack, 1, 4),
+            op: .Some("restart"), kind: .Some(.Custom("too many in a window"))),
+        verify.breaks("off by one", explore(.OffByOne, 2, 4),
+            op: .Some("restart"), kind: .Some(.Custom("too many in a window"))),
+        verify.breaks("revives", explore(.Revives, 1, 3),
+            op: .Some("restart"), kind: .Some(.Custom("after giving up"))),
+    ])
+}
+
+@derive(Copy)
+enum Cmd { Fine, Boom, Wait(u64) }
+
+test "run obeys Restarts over random scripts" {
+    verify.property(seed: 23, trials: 300) { mut t =>
+        let p: leikari.Policy = .{ max_restarts: t.pick(4), window_ns: 1 + t.pick(20) }
+        let script: Vec<Cmd> = []
+        for _ in 0..25 {
+            script.push(match t.pick(3) { 0 => Cmd.Fine, 1 => Cmd.Boom, _ => Cmd.Wait(t.pick(9)) })
+        }
+        // What should happen, worked out without an actor.
+        let expected = leikari.Restarts.new()
+        let now: u64 = 0
+        let handled: u64 = 0
+        let gave_up = false
+        for c in script {
+            handled = handled + 1
+            match c {
+                .Fine => {},
+                .Wait(ns) => { now = now + ns },
+                .Boom => if !expected.allow(p, now) { gave_up = true; break },
+            }
+        }
+        provide { std.sys.Clock.Test } {
+            let mailbox = std.sync.Channel.new<Cmd>(0)
+            for c in script { let _ = mailbox.send(c) }
+            std.sync.Channel.close(mailbox)
+            let exit = leikari.run(mailbox, p, { => () }, { (mut _s: (), move c: Cmd) -> leikari.Step =>
+                match c {
+                    .Fine => leikari.Step.Continue,
+                    .Boom => leikari.Step.Crash { reason: "boom" },
+                    .Wait(ns) => { std.sys.Clock.sleep(std.time.nanos(ns)); leikari.Step.Continue },
+                }
+            })
+            let left = std.sync.Channel.into_vec(move mailbox).len()
+            let restarts = expected.total()
+            let want = if gave_up { leikari.Exit.GaveUp { restarts, reason: "boom" } } else { leikari.Exit.Closed { restarts } }
+            exit == want && left == script.len() - handled
+        }
+    }
+}
+
+test "backoff doubles up to its cap and no further" {
+    let p: leikari.Policy = .{ backoff_ns: 100, max_backoff_ns: 1000 }
+    assert [p.delay(0, 0), p.delay(1, 0), p.delay(2, 0), p.delay(3, 0)] == [100, 200, 400, 800]
+    assert p.delay(4, 0) == 1000 && p.delay(1000000, 0) == 1000
+    let flat: leikari.Policy = .{ backoff_ns: 100 }
+    assert flat.delay(0, 0) == 100 && flat.delay(9, 0) == 100
+    let none: leikari.Policy = .{}
+    assert none.delay(9, 9) == 0
+    let huge: leikari.Policy = .{ backoff_ns: 1, max_backoff_ns: std.u64.MAX }
+    assert huge.delay(200, 0) == std.u64.MAX
+}
+
+test "jitter keeps every wait in the upper half of its range and depends on the seed" {
+    verify.property(seed: 5, trials: 500) { mut t =>
+        let plain: leikari.Policy = .{ backoff_ns: t.pick(1000), max_backoff_ns: t.pick(100000) }
+        let mixed = leikari.Policy { jitter_seed: .Some(t.draw<u64>()), ..plain }
+        let streak = t.pick(12)
+        let full = plain.delay(streak, 0)
+        let got = mixed.delay(streak, t.draw<u64>())
+        got <= full && got >= full / 2
+    }
+    let a: leikari.Policy = .{ backoff_ns: 1000000, jitter_seed: .Some(1) }
+    let b: leikari.Policy = .{ backoff_ns: 1000000, jitter_seed: .Some(2) }
+    assert a.delay(0, 1) != b.delay(0, 1)
+    assert a.delay(0, 1) != a.delay(0, 2)
+    let extreme: leikari.Policy = .{ backoff_ns: std.u64.MAX, jitter_seed: .Some(3) }
+    assert extreme.delay(0, 0) >= std.u64.MAX / 2
+}
+
+test "jittered takes its seed from Random" {
+    provide { std.sys.Random.Fixed } {
+        let p: leikari.Policy = .{ backoff_ns: 1000000, max_restarts: 9 }
+        let mixed = p.jittered()?
+        assert mixed.jitter_seed is .Some(_)
+        assert mixed == p.jittered()?
+        assert mixed.max_restarts == 9
+    }
+}
+
+test "the backoff starts over after a quiet window" {
+    let p: leikari.Policy = .{ max_restarts: 10, window_ns: 1000, backoff_ns: 100, max_backoff_ns: 800 }
+    let r = leikari.Restarts.new()
+    assert r.crash(p, 0) == .Some(100)
+    // Running again since 100.
+    assert r.crash(p, 150) == .Some(200)
+    // Running again since 350, quiet for 999 and then for a full window.
+    assert r.crash(p, 1349) == .Some(400)
+    assert r.crash(p, 2749) == .Some(100)
+}

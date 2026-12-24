@@ -116,12 +116,12 @@ test "ask gets a reply from a forked actor, and a dropped handle is NoReply" {
             post(mailbox, .Bump)
             let first: u64 = match move leikari.ask(mailbox, 5000000000, { (move to: std.sync.Sink<u64>) -> Req => Req.Get { to: move to } }) {
                 .Ok(n) => n,
-                .Err(.Undelivered { msg }) => { dispose(move msg); 999 },
+                .Err(.Undelivered { msg } | .Full { msg }) => { dispose(move msg); 999 },
                 .Err(.NoReply | .Timeout) => 998,
             }
             let second = match move leikari.ask(mailbox, 5000000000, { (move to: std.sync.Sink<u64>) -> Req => Req.Refuse { to: move to } }) {
                 .Err(.NoReply) => true,
-                .Err(.Undelivered { msg }) => { dispose(move msg); false },
+                .Err(.Undelivered { msg } | .Full { msg }) => { dispose(move msg); false },
                 .Ok(_) | .Err(.Timeout) => false,
             }
             std.sync.Channel.close(mailbox)
