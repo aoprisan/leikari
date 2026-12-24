@@ -24,6 +24,8 @@ enum Mutant {
     StopsEverybody,
     /// A child that was asked to end is restarted when it crashes.
     RestartsTheStopped,
+    /// A new child inherits the request that ended the one before it.
+    InheritsTheStop,
 }
 
 @derive(Copy, Eq, Hash)
@@ -40,6 +42,8 @@ enum Act {
     /// Somebody asks for the child alone to end.
     Stop(u64),
     Finish(u64),
+    /// A new child starts under a number that is free again.
+    Start(u64),
     /// Someone sends the child a message.
     Send(u64),
     Shutdown,
@@ -130,7 +134,7 @@ impl verify.Model<World, Act> for Supervision {
             out.push(.Handle(child))
             out.push(.Crash(child))
             out.push(.Restart(child))
-            if m.stops { out.push(.Stop(child)) }
+            if m.stops { out.push(.Stop(child)); out.push(.Start(child)) }
             out.push(.Finish(child))
             out.push(.Send(child))
         }
@@ -144,8 +148,19 @@ impl verify.Model<World, Act> for Supervision {
             return .Some(next)
         }
         let child = match a {
-            .Look(c) | .Take(c) | .Handle(c) | .Crash(c) | .Restart(c) | .Stop(c) | .Finish(c) | .Send(c) => c,
+            .Look(c) | .Take(c) | .Handle(c) | .Crash(c) | .Restart(c) | .Stop(c) | .Finish(c) | .Start(c) | .Send(c) => c,
             .Shutdown => 0,
+        }
+        if a is .Start(_) {
+            let was_asked = w.roster.leaving[child]
+            if !next.roster.enter(child) { return .None }
+            if m.mutant == .InheritsTheStop { next.roster.leaving[child] = was_asked }
+            // New state: nothing that happened before can be missing from it.
+            next.old[child] = false
+            next.asked[child] = false
+            next.hand[child] = .None
+            if w.mailbox[child].is_some() { next.mailbox[child] = .Some(false) }
+            return .Some(next)
         }
         if w.roster.seats[child] != .Running { return .None }
         let busy = w.hand[child].is_some()
@@ -211,6 +226,7 @@ impl verify.Model<World, Act> for Supervision {
                 next.asked[child] = true
             },
             .Finish(_) => next.roster.exit(child),
+            .Start(_) => {},
             .Send(to) => {
                 if w.mailbox[to].is_some() { return .None }
                 next.mailbox[to] = .Some(w.old[to])
@@ -247,7 +263,7 @@ impl verify.Named<Act> for Supervision {
     fn action_name(_m: Self, a: Act) -> str {
         match a {
             .Look(c) => "look $c", .Take(c) => "take $c", .Handle(c) => "handle $c",
-            .Crash(c) => "crash $c", .Restart(c) => "restart $c", .Stop(c) => "stop $c", .Finish(c) => "finish $c", .Send(c) => "send $c",
+            .Crash(c) => "crash $c", .Restart(c) => "restart $c", .Stop(c) => "stop $c", .Finish(c) => "finish $c", .Start(c) => "start $c", .Send(c) => "send $c",
             .Shutdown => "shutdown",
         }
     }
@@ -266,7 +282,7 @@ test "model: a group shuts down in reverse, shares one limit and restarts exactl
 }
 
 @timeout(ms: 120000)
-test "model: the same when single children are asked to end" {
+test "model: the same when single children are asked to end, and new ones take their numbers" {
     for strategy in [leikari.Strategy.OneForOne, .OneForAll, .RestForOne] {
         for children in 1u64..=2 { explore(strategy, children, .None, true).assert_proved() }
     }
@@ -296,6 +312,8 @@ test "model: broken groups are caught for the right reason" {
             op: .Some("leave"), kind: .Some(.Custom("nobody asked"))),
         verify.breaks("restarts a child that was asked to end", explore(.OneForOne, 1, .RestartsTheStopped, true),
             op: .Some("crash"), kind: .Some(.Custom("restarted during shutdown"))),
+        verify.breaks("a new child inherits a stop", explore(.OneForOne, 1, .InheritsTheStop, true),
+            op: .Some("leave"), kind: .Some(.Custom("nobody asked"))),
     ])
 }
 
