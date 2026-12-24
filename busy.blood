@@ -1,0 +1,62 @@
+namespace leikari
+
+/// An actor in the middle of a handler, an `idle` call or an `init`, as [[Group.busy]] reports it.
+@derive(Eq, Show)
+pub struct Busy {
+    /// As in [[Crash]]: one number per level, and the actor's number last if it is in a pool.
+    pub path: Vec<u64>,
+    /// For how long already, on the clock `Channel.recv_timeout` waits on.
+    pub for_ns: u64,
+}
+
+/// What one thread of a group is doing.
+struct Desk {
+    /// Empty if nobody sits here.
+    path: Vec<u64>,
+    /// The pool actor at work, if this is a pool's thread.
+    actor: Option<u64>,
+    /// Since when, or `.None` between two calls.
+    since: Option<u64>,
+}
+
+/// All threads of a tree of groups. There are never many, so a list will do.
+struct Office { desks: Vec<Desk> }
+
+fn Office.new() -> Office { Office { desks: [] } }
+
+/// Gives a thread a desk and returns its number.
+fn Office.sit(mut o: Office, path: Vec<u64>) -> u64 {
+    for i in 0..o.desks.len() {
+        if o.desks[i].path.is_empty() {
+            o.desks[i].path = path.clone()
+            return i
+        }
+    }
+    o.desks.push(Desk { path: path.clone(), actor: .None, since: .None })
+    o.desks.len() - 1
+}
+
+fn Office.start(mut o: Office, desk: u64, actor: Option<u64>, now: u64) {
+    o.desks[desk].actor = actor
+    o.desks[desk].since = .Some(now)
+}
+
+fn Office.stop(mut o: Office, desk: u64) { o.desks[desk].since = .None }
+
+fn Office.rise(mut o: Office, desk: u64) { o.desks[desk] = Desk { path: [], actor: .None, since: .None } }
+
+fn Office.busy(o: Office, now: u64, at_least_ns: u64) -> Vec<Busy> {
+    let out: Vec<Busy> = []
+    for d in o.desks {
+        if d.since is .Some(since) {
+            let for_ns = if now > since { now - since } else { 0 }
+            if for_ns >= at_least_ns {
+                let path = d.path.clone()
+                if d.actor is .Some(actor) { path.push(actor) }
+                out.push(Busy { path: move path, for_ns })
+            }
+        }
+    }
+    out.sort_by { (a: Busy, b: Busy) -> std.Ordering => b.for_ns.cmp(a.for_ns) }
+    out
+}

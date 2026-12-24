@@ -137,7 +137,7 @@ fn Roster.resume(mut r: Roster, seat: u64, renewed: bool) -> Pulse {
 ///   the old state. It does not wait for the backoff of the child that crashed, or for its `init`.
 /// - A child that ends on its own (`Stop`, or a closed mailbox) is not restarted and does not
 ///   affect the others.
-/// - [[Group.next_crash]] tells who crashed, when and why.
+/// - [[Group.next_crash]] tells who crashed, when and why, and [[Group.busy]] who may be stuck.
 /// - A child can be a whole group, see [[Group.run_group]], or a [[Pool]], see [[Group.run_pool]].
 ///
 /// A waiting child looks for restarts and shutdown every 5 ms.
@@ -148,6 +148,8 @@ pub struct Group {
     priv end: std.sync.Mutex<Option<Exit>>,
     /// Used in the outermost group only.
     priv crashes: std.sync.Mutex<CrashLog>,
+    /// Likewise.
+    priv office: std.sync.Mutex<Office>,
     /// The group this one is nested in, and its number there.
     priv up: Option<view Group>,
     priv seat: u64,
@@ -156,16 +158,18 @@ pub struct Group {
 pub fn Group.new(strategy: Strategy, policy: Policy, children: u64) -> Group {
     Group {
         roster: std.sync.Mutex.new(Roster.new(strategy, children)), policy,
-        end: std.sync.Mutex.new(Option<Exit>.None), crashes: std.sync.Mutex.new(CrashLog.new()), up: .None, seat: 0,
+        end: std.sync.Mutex.new(Option<Exit>.None), crashes: std.sync.Mutex.new(CrashLog.new()),
+        office: std.sync.Mutex.new(Office.new()), up: .None, seat: 0,
     }
 }
 
 /// Ends the group. Call it once all children have ended.
 pub fn Group.release(move g: Group) {
-    let Group { roster, end, crashes, .. } = move g
+    let Group { roster, end, crashes, office, .. } = move g
     let _ = std.sync.Mutex.into_inner(move roster)
     let _ = std.sync.Mutex.into_inner(move end)
     let _ = std.sync.Mutex.into_inner(move crashes)
+    let _ = std.sync.Mutex.into_inner(move office)
 }
 
 /// Asks all children to end, last one first. Returns at once: the scope's end waits for them.
@@ -182,6 +186,44 @@ pub fn Group.shutdown(g: Group) { g.roster.with { mut r => r.stopping = true } }
 /// [[Group.run_timed]] child.
 pub fn Group.next_crash(g: Group) -> Option<Crash> { g.crashes.with { mut l => l.take() } }
 
+/// Who has been in the middle of a handler, an `idle` call or an `init` for at least `at_least_ns`,
+/// longest first. With 0, everybody at work right now.
+///
+/// A handler that never returns is no crash: nothing restarts it, and a shutdown waits for it. A
+/// thread cannot be ended from outside, so all a group can do is to tell. Waiting inside a handler, as
+/// for an [[ask]], counts as work. Waiting for a message or for a backoff to pass does not.
+///
+/// Ask the outermost group, as with [[Group.next_crash]].
+pub fn Group.busy(g: Group, at_least_ns: u64) -> Vec<Busy> {
+    let now = std.sync.wait_clock_ns()
+    g.office.with { mut o => o.busy(now, at_least_ns) }
+}
+
+/// Gives the calling thread a desk in the outermost group. `path` starts at a child of `g`.
+fn Group.sit(g: Group, path: Vec<u64>) -> u64 {
+    match g.up {
+        .Some(above) => above.sit(g.path_above(path)),
+        .None => g.office.with { mut o => o.sit(path) },
+    }
+}
+
+fn Group.rise(g: Group, desk: u64) {
+    match g.up { .Some(above) => above.rise(desk), .None => g.office.with { mut o => o.rise(desk) } }
+}
+
+fn Group.work(g: Group, desk: u64, actor: Option<u64>, on: bool) {
+    if g.up is .Some(above) { above.work(desk, actor, on); return }
+    let now = if on { std.sync.wait_clock_ns() } else { 0 }
+    g.office.with { mut o => if on { o.start(desk, actor, now) } else { o.stop(desk) } }
+}
+
+/// `path` as seen from the group above.
+fn Group.path_above(g: Group, path: Vec<u64>) -> Vec<u64> {
+    let longer: Vec<u64> = [g.seat]
+    for seat in path { longer.push(seat) }
+    longer
+}
+
 /// Runs child number `child` like [[run]]. Each number is good for one call: a second one traps.
 pub fn Group.run<S, M: ?Discard + std.Portable>(
     g: Group,
@@ -191,13 +233,16 @@ pub fn Group.run<S, M: ?Discard + std.Portable>(
     receive: |mut S, move M| -> Step from {},
 ) -> Exit needs { std.sys.Clock } {
     g.enter(child)
+    let desk = g.sit([child])
     let exit = serve(
         mailbox, init, receive,
         || -> Got<M> { wait_briefly(mailbox) },
         |mut _s: S| -> Step { Step.Continue },
         |now: u64, why: str| -> Ruling { g.crashed(child, now, why) },
         |in_hand: bool| -> Pulse { g.pulse(child, in_hand) },
+        |on: bool| -> () { g.work(desk, .None, on) },
     )
+    g.rise(desk)
     g.leave(child, exit)
     exit
 }
@@ -216,14 +261,17 @@ pub fn Group.run_timed<S, M: ?Discard + std.Portable>(
     g.enter(child)
     let rest = Rest.new()
     let agenda = Agenda.new<M>()
+    let desk = g.sit([child])
     let exit = serve(
         mailbox, init, receive,
         || -> Got<M> { wait_timed(mailbox, timers, mut agenda, mut rest, idle_ns, .Some(LOOK_UP_NS)) },
         idle,
         |now: u64, why: str| -> Ruling { g.crashed(child, now, why) },
         |in_hand: bool| -> Pulse { g.pulse(child, in_hand) },
+        |on: bool| -> () { g.work(desk, .None, on) },
     )
     agenda.finish(timers)
+    g.rise(desk)
     g.leave(child, exit)
     exit
 }
@@ -275,11 +323,13 @@ fn Group.branch(
     loop {
         let inner = Group {
             roster: std.sync.Mutex.new(Roster.new(strategy, children)), policy,
-            end: std.sync.Mutex.new(Option<Exit>.None), crashes: std.sync.Mutex.new(CrashLog.new()), up: .Some(g), seat: child,
+            end: std.sync.Mutex.new(Option<Exit>.None), crashes: std.sync.Mutex.new(CrashLog.new()),
+        office: std.sync.Mutex.new(Office.new()), up: .Some(g), seat: child,
         }
         body(inner)
-        let Group { roster, end, crashes, .. } = move inner
+        let Group { roster, end, crashes, office, .. } = move inner
         let _ = std.sync.Mutex.into_inner(move crashes)
+    let _ = std.sync.Mutex.into_inner(move office)
         let renewed = std.sync.Mutex.into_inner(move roster).renewed
         match move std.sync.Mutex.into_inner(move end) {
             .Some(.GaveUp { reason, .. }) => match g.crashed(child, std.sys.Clock.now(), reason) {
@@ -335,9 +385,12 @@ pub fn Group.run_pool<S: std.Portable, M: ?Discard + std.Portable>(
         let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..workers {
             all.push_linear(fork {
+                let desk = g.sit([child])
                 pool.serve_line(init, receive,
                     |in_hand: bool| -> Pulse { g.pulse_pool(child, in_hand, pool.generation) },
-                    |actor: u64, at: u64, why: str, verdict: Verdict| -> () { g.record([child, actor], at, why, verdict) })
+                    |actor: u64, at: u64, why: str, verdict: Verdict| -> () { g.record([child, actor], at, why, verdict) },
+                    |actor: Option<u64>| -> () { g.work(desk, actor, actor.is_some()) })
+                g.rise(desk)
             })
         }
         for t in move all { std.tasks.Task.join_ok(move t) }
@@ -403,11 +456,7 @@ fn Group.crashed(g: Group, child: u64, now: u64, reason: str) -> Ruling {
 /// Hands a crash up to the outermost group. `path` starts at a child of `g`.
 fn Group.record(g: Group, path: Vec<u64>, now: u64, reason: str, verdict: Verdict) {
     match g.up {
-        .Some(above) => {
-            let longer: Vec<u64> = [g.seat]
-            for seat in path { longer.push(seat) }
-            above.record(longer, now, reason, verdict)
-        },
+        .Some(above) => above.record(g.path_above(path), now, reason, verdict),
         .None => g.crashes.with { mut l => l.add(path, now, reason, verdict) },
     }
 }

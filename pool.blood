@@ -261,7 +261,7 @@ pub fn Pool.work<S: std.Portable, M: ?Discard + std.Portable>(
 ) needs { std.sys.Clock } {
     p.serve_line(init, receive, |_in_hand: bool| -> Pulse { Pulse.Go }, |actor: u64, at: u64, why: str, verdict: Verdict| -> () {
         p.record(actor, at, why, verdict)
-    })
+    }, |_actor: Option<u64>| -> () {})
 }
 
 fn Pool.record<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64, at: u64, why: str, verdict: Verdict) {
@@ -271,13 +271,15 @@ fn Pool.record<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor
 /// Whether the pool is closed and every message handled.
 fn Pool.is_done<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) -> bool { p.line.is_closed() }
 
-/// The loop of one worker. `pulse` is as in [[serve]], and `note` hears of every crash.
+/// The loop of one worker. `pulse` is as in [[serve]], `note` hears of every crash, and `work` of
+/// the actor whose code starts, or `.None` when it ends.
 fn Pool.serve_line<S: std.Portable, M: ?Discard + std.Portable>(
     p: Pool<S, M>,
     init: |u64| -> S from {},
     receive: |u64, mut S, move M| -> Step from {},
     pulse: |bool| -> Pulse from {},
     note: |u64, u64, str, Verdict| -> () from {},
+    work: |Option<u64>| -> () from {},
 ) needs { std.sys.Clock } {
     loop {
         if std.tasks.scope_cancelled() || pulse(false) is .Leave { return }
@@ -285,7 +287,7 @@ fn Pool.serve_line<S: std.Portable, M: ?Discard + std.Portable>(
         // Looking up now and then finds the sleepers and timers other workers left.
         let next = p.line.recv_timeout(p.fire_timers())
         match next {
-            .Ok(actor) => p.turn(actor, init, receive, pulse, note),
+            .Ok(actor) => p.turn(actor, init, receive, pulse, note, work),
             .Err(why) => if why is .Closed { return },
         }
         continue()
@@ -300,6 +302,7 @@ fn Pool.turn<S: std.Portable, M: ?Discard + std.Portable>(
     receive: |u64, mut S, move M| -> Step from {},
     pulse: |bool| -> Pulse from {},
     note: |u64, u64, str, Verdict| -> () from {},
+    work: |Option<u64>| -> () from {},
 ) needs { std.sys.Clock } {
     let slots = p.slots.view_linear()
     // Being in line makes this worker the only one here, so the core is always in its place.
@@ -321,9 +324,12 @@ fn Pool.turn<S: std.Portable, M: ?Discard + std.Portable>(
         leaving = pulse(true) is .Leave
         let generation = p.generation.load(.SeqCst)
         if built_in != generation { state = .None; built_in = generation }
+        work(.Some(actor))
         let current = match move state { .Some(s) => s, .None => init(actor) }
         state = .None
-        match receive(actor, mut current, move msg) {
+        let step = receive(actor, mut current, move msg)
+        work(.None)
+        match step {
             .Continue => { state = .Some(current) },
             .Stop => { exit = .Some(.Stopped { restarts: history.total() }) },
             .Crash { reason } => {
