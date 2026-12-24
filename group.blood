@@ -83,13 +83,25 @@ fn Roster.crash(mut r: Roster, child: u64, policy: Policy, now: u64) -> Ruling {
     if r.stopping { return .Leave }
     match r.history.crash(policy, now) {
         .Some(wait_ns) => {
-            for other in 0..r.seats.len() { if r.strategy.restarts(child, other) { r.outdate(other) } }
+            r.outdate_with(child)
             // The child that crashed starts over by itself, not at its next look.
             r.outdated[child] = false
             .Restart { wait_ns }
         },
         .None => { r.stopping = true; .GiveUp },
     }
+}
+
+/// Makes `child` start over on request. A group that is shutting down restarts nobody.
+fn Roster.restart(mut r: Roster, child: u64) -> bool {
+    if r.stopping || r.seats[child] != .Running { return false }
+    r.outdate_with(child)
+    true
+}
+
+/// Marks everybody who has to start over along with `child`.
+fn Roster.outdate_with(mut r: Roster, child: u64) {
+    for other in 0..r.seats.len() { if r.strategy.restarts(child, other) { r.outdate(other) } }
 }
 
 fn Roster.outdate(mut r: Roster, child: u64) { if r.seats[child] == .Running { r.outdated[child] = true } }
@@ -137,6 +149,7 @@ fn Roster.resume(mut r: Roster, seat: u64, renewed: bool) -> Pulse {
 ///   the old state. It does not wait for the backoff of the child that crashed, or for its `init`.
 /// - A child that ends on its own (`Stop`, or a closed mailbox) is not restarted and does not
 ///   affect the others.
+/// - [[Group.restart]] makes a child start over without a crash.
 /// - [[Group.next_crash]] tells who crashed, when and why, and [[Group.busy]] who may be stuck.
 /// - A child can be a whole group, see [[Group.run_group]], or a [[Pool]], see [[Group.run_pool]].
 ///
@@ -174,6 +187,21 @@ pub fn Group.release(move g: Group) {
 
 /// Asks all children to end, last one first. Returns at once: the scope's end waits for them.
 pub fn Group.shutdown(g: Group) { g.roster.with { mut r => r.stopping = true } }
+
+/// Makes child number `child` start over with fresh state, for example after a change of configuration,
+/// and with it whoever the strategy would restart had it crashed. False if the child is not running or
+/// the group is shutting down: then nothing happens.
+///
+/// - Returns at once. Whatever is sent to these children afterwards meets rebuilt state. A handler that
+///   is running finishes first, so this does not free a stuck one.
+/// - It is no crash: it does not count against the restart limit, adds no backoff, and is not in
+///   [[Group.next_crash]]. The `restarts` of an [[Exit]] do include it.
+/// - Mailboxes, queued messages and timers stay, as after a crash.
+/// - A handler may restart its own child: it starts over before the next message.
+pub fn Group.restart(g: Group, child: u64) -> bool {
+    g.follow()
+    g.roster.with { mut r => r.restart(child) }
+}
 
 /// Takes out the oldest crash that nobody has looked at yet, without waiting. The group keeps the
 /// latest 256.
