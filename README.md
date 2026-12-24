@@ -45,7 +45,7 @@ let unread = std.sync.Channel.into_vec(move mailbox)
 | `run_timed`, `Timers` | The same with messages to self after a delay, and an idle call |
 | `ask`, `answer` | Request and reply with one deadline. Forgetting to answer does not compile |
 | `Policy` | Restarts allowed per window, exponential backoff, a cap, optional jitter |
-| `Group` | Several children under one restart limit: one-for-one or one-for-all, shutdown in reverse order |
+| `Group` | Several children under one restart limit: one-for-one, one-for-all or rest-for-one, shutdown in reverse order |
 | `Pool` | Many actors of one kind on a fixed number of threads |
 
 The caller owns mailboxes and timers and gets back whatever was not handled.

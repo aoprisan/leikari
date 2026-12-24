@@ -14,6 +14,8 @@ enum Mutant {
     /// Handles a message without looking again after the wait.
     LooksOnlyBeforeWaiting,
     LeavesBeforeRebuilding,
+    /// Follows another strategy than the one asked for.
+    Follows(leikari.Strategy),
 }
 
 @derive(Copy, Eq, Hash)
@@ -26,7 +28,7 @@ enum Act {
     Handle(u64),
     Crash(u64),
     Finish(u64),
-    /// Child 0 sends another child a message that carries the epoch of the state it came from.
+    /// Someone sends the child a message.
     Send(u64),
     Shutdown,
 }
@@ -34,20 +36,36 @@ enum Act {
 @derive(Eq, Hash)
 struct World {
     roster: leikari.Roster,
-    /// Epoch of the state each child really holds.
-    built: Vec<u64>,
-    mailbox: Vec<Option<u64>>,
-    hand: Vec<Option<u64>>,
+    /// Children whose state is older than a crash that concerns them, by the model's own account.
+    old: Vec<bool>,
+    /// A message carries whether its receiver was `old` when it was sent.
+    mailbox: Vec<Option<bool>>,
+    hand: Vec<Option<bool>>,
     granted: u64,
     wrong_order: bool,
     late_restart: bool,
     stale: bool,
+    needless: bool,
 }
 
 const LIMIT: u64 = 2
 
 @derive(Copy)
 struct Supervision { strategy: leikari.Strategy, children: u64, mutant: Mutant }
+
+fn must_restart(s: leikari.Strategy, crashed: u64, other: u64) -> bool {
+    if other == crashed || s == .OneForAll { return true }
+    s == .RestForOne && other > crashed
+}
+
+/// Child `child` builds new state.
+fn rebuild(mut w: World, child: u64) {
+    if !w.old[child] { w.needless = true }
+    w.old[child] = false
+    // Mail sent before this is no newer than the state any more.
+    if w.mailbox[child].is_some() { w.mailbox[child] = .Some(false) }
+    if w.hand[child].is_some() { w.hand[child] = .Some(false) }
+}
 
 fn look(m: Supervision, mut w: World, child: u64) -> leikari.Pulse {
     let stopping = w.roster.stopping
@@ -67,13 +85,14 @@ fn crash(m: Supervision, mut w: World, child: u64) -> leikari.Ruling {
 
 impl verify.Model<World, Act> for Supervision {
     fn init(m: Self, mut out: Vec<World>) {
+        let followed = match m.mutant { .Follows(other) => other, _ => m.strategy }
         let w = World {
-            roster: leikari.Roster.new(m.strategy, m.children), built: [], mailbox: [], hand: [],
-            granted: 0, wrong_order: false, late_restart: false, stale: false,
+            roster: leikari.Roster.new(followed, m.children), old: [], mailbox: [], hand: [],
+            granted: 0, wrong_order: false, late_restart: false, stale: false, needless: false,
         }
         for child in 0..m.children {
             let _ = w.roster.enter(child)
-            w.built.push(0)
+            w.old.push(false)
             w.mailbox.push(.None)
             w.hand.push(.None)
         }
@@ -81,7 +100,7 @@ impl verify.Model<World, Act> for Supervision {
     }
     fn actions(m: Self, w: World, mut out: Vec<Act>) {
         // A state that is already wrong needs no successors.
-        if w.wrong_order || w.late_restart || w.stale || w.granted > LIMIT { return }
+        if w.wrong_order || w.late_restart || w.stale || w.needless || w.granted > LIMIT { return }
         out.push(.Shutdown)
         for child in 0..m.children {
             out.push(.Look(child))
@@ -89,7 +108,7 @@ impl verify.Model<World, Act> for Supervision {
             out.push(.Handle(child))
             out.push(.Crash(child))
             out.push(.Finish(child))
-            if child > 0 { out.push(.Send(child)) }
+            out.push(.Send(child))
         }
     }
     fn step(m: Self, w: World, a: Act) -> Option<World> {
@@ -100,8 +119,8 @@ impl verify.Model<World, Act> for Supervision {
             return .Some(next)
         }
         let child = match a {
-            .Look(c) | .Take(c) | .Handle(c) | .Crash(c) | .Finish(c) => c,
-            .Send(_) | .Shutdown => 0,
+            .Look(c) | .Take(c) | .Handle(c) | .Crash(c) | .Finish(c) | .Send(c) => c,
+            .Shutdown => 0,
         }
         if w.roster.seats[child] != .Running { return .None }
         let busy = w.hand[child].is_some()
@@ -110,7 +129,7 @@ impl verify.Model<World, Act> for Supervision {
                 if busy { return .None }
                 match look(m, mut next, child) {
                     .Go => {},
-                    .Rebuild => { next.built[child] = next.roster.epoch },
+                    .Rebuild => rebuild(mut next, child),
                     .Leave => {
                         next.roster.exit(child)
                         for later in child + 1..m.children {
@@ -125,19 +144,22 @@ impl verify.Model<World, Act> for Supervision {
                 next.mailbox[child] = .None
             },
             .Handle(_) => {
-                let .Some(sent_in) = w.hand[child] else { return .None }
+                let .Some(sent_since) = w.hand[child] else { return .None }
                 next.hand[child] = .None
                 if m.mutant != .LooksOnlyBeforeWaiting && look(m, mut next, child) == .Rebuild {
-                    next.built[child] = next.roster.epoch
+                    rebuild(mut next, child)
                 }
-                next.stale = next.built[child] < sent_in
+                next.stale = next.old[child] && sent_since
             },
             .Crash(_) => {
                 next.hand[child] = .None
                 match crash(m, mut next, child) {
                     .Restart { .. } => {
                         next.granted = w.granted + 1
-                        next.built[child] = next.roster.epoch
+                        for other in 0..m.children {
+                            if must_restart(m.strategy, child, other) { next.old[other] = true }
+                        }
+                        rebuild(mut next, child)
                         next.late_restart = w.roster.stopping
                     },
                     .GiveUp | .Leave => next.roster.exit(child),
@@ -146,7 +168,7 @@ impl verify.Model<World, Act> for Supervision {
             .Finish(_) => next.roster.exit(child),
             .Send(to) => {
                 if w.mailbox[to].is_some() { return .None }
-                next.mailbox[to] = .Some(w.built[0])
+                next.mailbox[to] = .Some(w.old[to])
             },
             .Shutdown => {},
         }
@@ -157,6 +179,7 @@ impl verify.Model<World, Act> for Supervision {
         if w.late_restart { broken.push(verify.FailureId.invariant("crash", .Custom("restarted during shutdown"))) }
         if w.granted > LIMIT { broken.push(verify.FailureId.invariant("crash", .Custom("over the group's limit"))) }
         if w.stale { broken.push(verify.FailureId.invariant("handle", .Custom("stale state"))) }
+        if w.needless { broken.push(verify.FailureId.invariant("rebuild", .Custom("without a reason"))) }
         // A shutdown can always go on: the last running child may leave.
         if w.roster.stopping {
             let last: Option<u64> = .None
@@ -184,8 +207,8 @@ fn explore(strategy: leikari.Strategy, children: u64, mutant: Mutant) -> verify.
 }
 
 @timeout(ms: 120000)
-test "model: a group shuts down in reverse, shares one limit and never uses stale state" {
-    for strategy in [leikari.Strategy.OneForOne, .OneForAll] {
+test "model: a group shuts down in reverse, shares one limit and restarts exactly those it must" {
+    for strategy in [leikari.Strategy.OneForOne, .OneForAll, .RestForOne] {
         for children in 1u64..=3 { explore(strategy, children, .None).assert_proved() }
     }
 }
@@ -202,6 +225,10 @@ test "model: broken groups are caught for the right reason" {
             op: .Some("handle"), kind: .Some(.Custom("stale state"))),
         verify.breaks("leaves before rebuilding", explore(.OneForAll, 2, .LeavesBeforeRebuilding),
             op: .Some("handle"), kind: .Some(.Custom("stale state"))),
+        verify.breaks("rest-for-one spares later children", explore(.RestForOne, 2, .Follows(.OneForOne)),
+            op: .Some("handle"), kind: .Some(.Custom("stale state"))),
+        verify.breaks("rest-for-one restarts earlier children", explore(.RestForOne, 2, .Follows(.OneForAll)),
+            op: .Some("rebuild"), kind: .Some(.Custom("without a reason"))),
     ])
 }
 
@@ -275,8 +302,59 @@ test "one-for-all rebuilds the sibling's state too" (seed: u64) {
     }
 }
 
+/// Three children count to 5, `crashed` crashes, and each gets another 1. What each logged for that 1,
+/// without its number: 6 on old state, 1 on new.
+fn crash_one_of_three(crashed: u64) -> (Vec<u64>, Vec<leikari.Exit>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let g = leikari.Group.new(.RestForOne, .{}, 3)
+    let boxes: Vec<std.sync.Channel<Msg>> = [std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8)]
+    let log = std.sync.Channel.new<u64>(0)
+    let exits: Vec<leikari.Exit> = scope {
+        let ta = fork { count(g, 0, boxes[0], log) }
+        let tb = fork { count(g, 1, boxes[1], log) }
+        let tc = fork { count(g, 2, boxes[2], log) }
+        for child in 0u64..3 { let _ = boxes[child].send(.Add(5)) }
+        nap(20 * MS)
+        let _ = boxes[crashed].send(.Boom)
+        nap(20 * MS)
+        for child in 0u64..3 { let _ = boxes[child].send(.Add(1)); nap(5 * MS) }
+        nap(20 * MS)
+        g.shutdown()
+        [std.tasks.Task.join_ok(move ta), std.tasks.Task.join_ok(move tb), std.tasks.Task.join_ok(move tc)]
+    }
+    leikari.Group.release(move g)
+    for box in move boxes { std.sync.Channel.release(move box) }
+    let all = std.sync.Channel.into_vec(move log)
+    assert all.len() == 9
+    // The first three are the 5s in any order, the last three the goodbyes.
+    assert [all[6], all[7], all[8]] == [2999, 1999, 999]
+    ([all[3], all[4] - 1000, all[5] - 2000], move exits)
+}
+
+@tag("vm")
+test "rest-for-one restarts the crashed child and later ones only" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        for crashed in 0u64..3 {
+            let (totals, exits) = crash_one_of_three(crashed)
+            for child in 0u64..3 {
+                let hit = child >= crashed
+                assert totals[child] == (if hit { 1u64 } else { 6 })
+                assert exits[child] == .Shutdown { restarts: if hit { 1 } else { 0 } }
+            }
+        }
+    }
+}
+
 @timeout(ms: 20000)
-test "on real threads: both strategies behave the same" {
+test "on real threads: rest-for-one spares the first child when the second crashes" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let (totals, _) = crash_one_of_three(1)
+        assert totals == [6, 1, 1]
+    }
+}
+
+@timeout(ms: 20000)
+test "on real threads: one-for-one and one-for-all behave the same" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         let (one, _, _) = crash_next_door(.OneForOne)
         assert one == [5, 6, 1999, 999]
