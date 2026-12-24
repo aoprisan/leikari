@@ -1,0 +1,565 @@
+namespace leikari.nested_tests
+
+const MS: u64 = 1000000
+
+// ---- the model ----
+//
+// An outer group of three: 0 and 2 are plain actors, 1 is a group of two. All of it runs on the
+// library's own `Roster`. `group_tests` covers one group by itself.
+
+@derive(Copy, Eq)
+enum Mutant {
+    None,
+    /// An inner child handles a message without asking the group above.
+    HandlesWithoutFollowing,
+    /// The inner group passes on the first restart from above and misses later ones.
+    FollowsOnce,
+    /// Ends the branch as soon as the outer group shuts down.
+    LeavesTooEarly,
+    /// Takes an inner group that gave up for one that finished.
+    HidesFailure,
+}
+
+@derive(Copy, Eq, Hash)
+enum Act {
+    /// The inner child looks up between two messages.
+    Look(u64), Take(u64), Handle(u64), Crash(u64), Finish(u64), Send(u64),
+    /// The inner group has ended and the branch decides what is next.
+    Resume,
+    /// A plain outer child crashes, ends by itself, or leaves in a shutdown.
+    OuterCrash(u64), OuterFinish(u64), OuterLeave(u64),
+    Shutdown,
+}
+
+@derive(Eq, Hash)
+struct World {
+    outer: leikari.Roster,
+    inner: leikari.Roster,
+    gave_up: bool,
+    /// Inner children whose state is older than a crash that concerns them.
+    old: Vec<bool>,
+    /// A message carries whether its receiver was `old` when it was sent.
+    mailbox: Vec<Option<bool>>,
+    hand: Vec<Option<bool>>,
+    /// The branch has to start over, by the model's own account.
+    owed: bool,
+    ended: bool,
+    stale: bool,
+    needless: bool,
+    missed: bool,
+    wrong_order: bool,
+}
+
+const INNER: u64 = 2
+const BRANCH: u64 = 1
+
+@derive(Copy)
+struct Tree { strategy: leikari.Strategy, mutant: Mutant }
+
+fn inner_group() -> leikari.Roster {
+    let r = leikari.Roster.new(.OneForOne, INNER)
+    for child in 0..INNER { let _ = r.enter(child) }
+    r
+}
+
+fn concerns(s: leikari.Strategy, crashed: u64) -> bool { s == .OneForAll || (s == .RestForOne && crashed < BRANCH) }
+
+fn follow(m: Tree, mut w: World) {
+    if m.mutant == .FollowsOnce && w.inner.renewed { return }
+    w.inner.follow(mut w.outer, BRANCH)
+}
+
+fn rebuild(mut w: World, child: u64) {
+    if !w.old[child] { w.needless = true }
+    w.old[child] = false
+    // Mail sent before this is no newer than the state any more.
+    if w.mailbox[child].is_some() { w.mailbox[child] = .Some(false) }
+    if w.hand[child].is_some() { w.hand[child] = .Some(false) }
+}
+
+/// The branch starts a new inner group.
+fn restart(mut w: World) {
+    if !w.owed { w.needless = true }
+    w.owed = false
+    w.gave_up = false
+    w.inner = inner_group()
+    for child in 0..INNER {
+        w.old[child] = false
+        if w.mailbox[child].is_some() { w.mailbox[child] = .Some(false) }
+    }
+}
+
+fn over(r: leikari.Roster) -> bool {
+    for seat in r.seats { if seat == .Running { return false } }
+    true
+}
+
+impl verify.Model<World, Act> for Tree {
+    fn init(m: Self, mut out: Vec<World>) {
+        let outer = leikari.Roster.new(m.strategy, 3)
+        for child in 0u64..3 { let _ = outer.enter(child) }
+        out.push(World {
+            outer, inner: inner_group(), gave_up: false, old: [false, false], mailbox: [.None, .None], hand: [.None, .None],
+            owed: false, ended: false, stale: false, needless: false, missed: false, wrong_order: false,
+        })
+    }
+    fn actions(m: Self, w: World, mut out: Vec<Act>) {
+        if w.ended || w.stale || w.needless { return }
+        for child in 0..INNER {
+            out.push(.Look(child))
+            out.push(.Take(child))
+            out.push(.Handle(child))
+            out.push(.Crash(child))
+            out.push(.Finish(child))
+            out.push(.Send(child))
+        }
+        for child in [0u64, 2] {
+            out.push(.OuterCrash(child))
+            out.push(.OuterFinish(child))
+            out.push(.OuterLeave(child))
+        }
+        out.push(.Resume)
+        out.push(.Shutdown)
+    }
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        let next = w.clone()
+        match a {
+            .Shutdown => {
+                if w.outer.stopping { return .None }
+                next.outer.stopping = true
+            },
+            .OuterFinish(c) => {
+                if w.outer.seats[c] != .Running { return .None }
+                next.outer.exit(c)
+            },
+            .OuterLeave(c) => {
+                if w.outer.seats[c] != .Running || !w.outer.may_leave(c) { return .None }
+                next.outer.exit(c)
+            },
+            .OuterCrash(c) => {
+                if w.outer.seats[c] != .Running { return .None }
+                let ruling = next.outer.crash(c, .{ max_restarts: 2 }, 0)
+                if ruling is .Restart { .. } {
+                    if concerns(m.strategy, c) {
+                        next.owed = true
+                        for child in 0..INNER { if w.inner.seats[child] == .Running { next.old[child] = true } }
+                    }
+                } else {
+                    next.outer.exit(c)
+                }
+            },
+            .Resume => {
+                if !over(w.inner) { return .None }
+                let gave_up = w.gave_up && m.mutant != .HidesFailure
+                if gave_up {
+                    match next.outer.crash(BRANCH, .{ max_restarts: 2 }, 0) {
+                        .Restart { .. } => restart(mut next),
+                        .GiveUp | .Leave => { next.ended = true },
+                    }
+                } else {
+                    follow(m, mut next)
+                    if m.mutant == .LeavesTooEarly && w.outer.stopping {
+                        next.ended = true
+                    } else {
+                        match next.outer.resume(BRANCH, next.inner.renewed) {
+                            .Rebuild => restart(mut next),
+                            .Leave => { next.ended = true },
+                            .Go => { next.ended = true; next.missed = w.owed },
+                        }
+                    }
+                    // Those after the branch may still need it, unless it ended by itself.
+                    if next.ended && w.owed && w.outer.seats[2] == .Running { next.wrong_order = true }
+                }
+            },
+            .Send(c) => {
+                if w.mailbox[c].is_some() { return .None }
+                // Between two inner groups there is no state, so nothing can be stale.
+                next.mailbox[c] = .Some(w.old[c])
+            },
+            .Look(c) => {
+                if w.inner.seats[c] != .Running || w.hand[c].is_some() { return .None }
+                follow(m, mut next)
+                match next.inner.look(c, false) {
+                    .Go => {},
+                    .Rebuild => rebuild(mut next, c),
+                    .Leave => next.inner.exit(c),
+                }
+            },
+            .Take(c) => {
+                if w.inner.seats[c] != .Running || w.hand[c].is_some() || w.mailbox[c].is_none() { return .None }
+                next.hand[c] = w.mailbox[c]
+                next.mailbox[c] = .None
+            },
+            .Handle(c) => {
+                let .Some(sent_since) = w.hand[c] else { return .None }
+                next.hand[c] = .None
+                if m.mutant != .HandlesWithoutFollowing { follow(m, mut next) }
+                if next.inner.look(c, true) == .Rebuild { rebuild(mut next, c) }
+                next.stale = next.old[c] && sent_since
+            },
+            .Crash(c) => {
+                if w.inner.seats[c] != .Running { return .None }
+                next.hand[c] = .None
+                follow(m, mut next)
+                match next.inner.crash(c, .{ max_restarts: 1 }, 0) {
+                    .Restart { .. } => { next.old[c] = true; rebuild(mut next, c) },
+                    .GiveUp => { next.gave_up = true; next.owed = true; next.inner.exit(c) },
+                    .Leave => next.inner.exit(c),
+                }
+            },
+            .Finish(c) => {
+                if w.inner.seats[c] != .Running { return .None }
+                next.hand[c] = .None
+                next.inner.exit(c)
+            },
+        }
+        .Some(next)
+    }
+    fn check(m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        if w.stale { broken.push(verify.FailureId.invariant("handle", .Custom("stale state"))) }
+        if w.needless { broken.push(verify.FailureId.invariant("rebuild", .Custom("without a reason"))) }
+        if w.missed { broken.push(verify.FailureId.invariant("resume", .Custom("restart missed"))) }
+        if w.wrong_order { broken.push(verify.FailureId.invariant("resume", .Custom("gone before a later child"))) }
+    }
+}
+
+impl verify.Named<Act> for Tree {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Look(c) => "look $c", .Take(c) => "take $c", .Handle(c) => "handle $c", .Crash(c) => "crash $c",
+            .Finish(c) => "finish $c", .Send(c) => "send $c", .Resume => "resume",
+            .OuterCrash(c) => "outer crash $c", .OuterFinish(c) => "outer finish $c",
+            .OuterLeave(c) => "outer leave $c", .Shutdown => "shutdown",
+        }
+    }
+}
+
+fn explore(strategy: leikari.Strategy, mutant: Mutant) -> verify.Proof<Act> {
+    verify.spec<Tree, World, Act>(Tree { strategy, mutant }).try_explore(.{ name: "tree" }).verdict
+}
+
+@timeout(ms: 120000)
+test "model: a nested group restarts when it must, only then, and never uses stale state" {
+    for strategy in [leikari.Strategy.OneForOne, .OneForAll, .RestForOne] { explore(strategy, .None).assert_proved() }
+}
+
+@timeout(ms: 120000)
+test "model: broken nesting is caught for the right reason" {
+    verify.assert_all_break([
+        verify.breaks("handles without following", explore(.OneForAll, .HandlesWithoutFollowing),
+            op: .Some("handle"), kind: .Some(.Custom("stale state"))),
+        verify.breaks("follows once", explore(.OneForAll, .FollowsOnce),
+            op: .Some("handle"), kind: .Some(.Custom("stale state"))),
+        verify.breaks("leaves too early", explore(.OneForAll, .LeavesTooEarly),
+            op: .Some("resume"), kind: .Some(.Custom("gone before a later child"))),
+        verify.breaks("hides failure", explore(.OneForOne, .HidesFailure),
+            op: .Some("resume"), kind: .Some(.Custom("restart missed"))),
+    ])
+}
+
+// ---- real actors ----
+
+@derive(Copy)
+enum Msg { Add(u64), Boom, Quit }
+
+/// Counts, and notes `id * 1000 + total` after every message and `id * 1000 + 999` at its end.
+fn count(g: leikari.Group, seat: u64, id: u64, mailbox: std.sync.Channel<Msg>, log: std.sync.Channel<u64>) -> leikari.Exit needs { std.sys.Clock } {
+    let exit = g.run(seat, mailbox, { => 0u64 }, { (mut n: u64, move m: Msg) -> leikari.Step =>
+        match m {
+            .Add(k) => { n = n + k; let _ = log.send(id * 1000 + n); leikari.Step.Continue },
+            .Boom => leikari.Step.Crash { reason: "boom" },
+            .Quit => leikari.Step.Stop,
+        }
+    })
+    let _ = log.send(id * 1000 + 999)
+    exit
+}
+
+/// Actors `id` and `id + 1` as children 0 and 1 of `g`.
+fn pair(g: leikari.Group, id: u64, boxes: Vec<std.sync.Channel<Msg>>, log: std.sync.Channel<u64>) needs { std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let a = fork { count(g, 0, id, boxes[id], log) }
+        let b = fork { count(g, 1, id + 1, boxes[id + 1], log) }
+        let _ = std.tasks.Task.join_ok(move a)
+        let _ = std.tasks.Task.join_ok(move b)
+    }
+}
+
+fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ms * MS)) }
+
+fn say(boxes: Vec<std.sync.Channel<Msg>>, id: u64, m: Msg) { let _ = boxes[id].send(m) }
+
+/// Actor 0 is child 0 of the outer group. Actors 1 and 2 are a one-for-one group in seat 1 that allows
+/// one restart. `script` sends the messages.
+fn tree(
+    strategy: leikari.Strategy,
+    policy: leikari.Policy,
+    script: |leikari.Group, Vec<std.sync.Channel<Msg>>| -> () from {},
+) -> (Vec<u64>, leikari.Exit, leikari.Exit) needs { std.sys.Clock, std.tasks.Tasks } {
+    let g = leikari.Group.new(strategy, policy, 2)
+    let boxes: Vec<std.sync.Channel<Msg>> = [std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8)]
+    let log = std.sync.Channel.new<u64>(0)
+    let (a, b) = scope {
+        let plain = fork { count(g, 0, 0, boxes[0], log) }
+        let branch = fork {
+            g.run_group(1, .OneForOne, .{ max_restarts: 1 }, 2, { (inner: leikari.Group) -> () => pair(inner, 1, boxes, log) })
+        }
+        script(g, boxes)
+        (std.tasks.Task.join_ok(move plain), std.tasks.Task.join_ok(move branch))
+    }
+    leikari.Group.release(move g)
+    for box in move boxes { std.sync.Channel.release(move box) }
+    (std.sync.Channel.into_vec(move log), a, b)
+}
+
+/// The inner group gives up on its second crash and is started again as a whole.
+fn inner_gives_up() -> (Vec<u64>, leikari.Exit, leikari.Exit) needs { std.sys.Clock, std.tasks.Tasks } {
+    tree(.OneForOne, .{}, { (g: leikari.Group, boxes: Vec<std.sync.Channel<Msg>>) -> () =>
+        for id in 0u64..3 { say(boxes, id, .Add(5)); nap(20) }
+        say(boxes, 2, .Boom)
+        nap(20)
+        say(boxes, 1, .Add(1))
+        nap(20)
+        say(boxes, 2, .Boom)
+        nap(40)
+        for id in 0u64..3 { say(boxes, id, .Add(1)); nap(20) }
+        g.shutdown()
+    })
+}
+
+@tag("vm")
+test "a group that gives up is one crash above, and starts over as a whole" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (log, a, b) = inner_gives_up()
+        // Actor 1 outlives the first crash of its sibling, not the end of its group.
+        assert log == [5, 1005, 2005, 1006, 2999, 1999, 6, 1001, 2001, 2999, 1999, 999]
+        assert a == .Shutdown { restarts: 0 }
+        assert b == .Shutdown { restarts: 1 }
+    }
+}
+
+@timeout(ms: 20000)
+test "on real threads: a group that gives up starts over as a whole" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let (log, _, b) = inner_gives_up()
+        assert log == [5, 1005, 2005, 1006, 2999, 1999, 6, 1001, 2001, 2999, 1999, 999]
+        assert b == .Shutdown { restarts: 1 }
+    }
+}
+
+@tag("vm")
+test "giving up climbs the tree with its reason and ends all of it, last first" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (log, a, b) = tree(.OneForOne, .{ max_restarts: 0 }, { (_g: leikari.Group, boxes: Vec<std.sync.Channel<Msg>>) -> () =>
+            say(boxes, 2, .Boom)
+            say(boxes, 2, .Boom)
+        })
+        assert log == [2999, 1999, 999]
+        assert a == .Shutdown { restarts: 0 }
+        assert b == .GaveUp { restarts: 0, reason: "boom" }
+    }
+}
+
+@tag("vm")
+test "a crash above restarts the whole branch, and nothing sent after it meets old state" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForAll, .{}, 2)
+        let boxes: Vec<std.sync.Channel<Msg>> = [std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8)]
+        let log = std.sync.Channel.new<u64>(0)
+        let exit = scope {
+            let plain = fork {
+                g.run(0, boxes[0], { => () }, { (mut _s: (), move m: Msg) -> leikari.Step =>
+                    if m is .Boom { return leikari.Step.Crash { reason: "boom" } }
+                    say(boxes, 1, m)
+                    leikari.Step.Continue
+                })
+            }
+            let branch = fork {
+                g.run_group(1, .OneForOne, .{}, 2, { (inner: leikari.Group) -> () => pair(inner, 1, boxes, log) })
+            }
+            say(boxes, 1, .Add(5))
+            // Actor 1 now waits, and next looks up at 15 ms. The crash and the message come before.
+            nap(11)
+            say(boxes, 0, .Boom)
+            say(boxes, 0, .Add(1))
+            nap(40)
+            g.shutdown()
+            let _ = std.tasks.Task.join_ok(move plain)
+            std.tasks.Task.join_ok(move branch)
+        }
+        leikari.Group.release(move g)
+        for box in move boxes { std.sync.Channel.release(move box) }
+        assert std.sync.Channel.into_vec(move log) == [1005, 1001, 2999, 1999, 2999, 1999]
+        assert exit == .Shutdown { restarts: 1 }
+    }
+}
+
+@tag("vm")
+test "a branch whose children all end by themselves is not started again" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (log, a, b) = tree(.OneForAll, .{}, { (g: leikari.Group, boxes: Vec<std.sync.Channel<Msg>>) -> () =>
+            say(boxes, 1, .Quit)
+            nap(20)
+            say(boxes, 2, .Quit)
+            nap(20)
+            say(boxes, 0, .Boom)
+            nap(20)
+            g.shutdown()
+        })
+        assert log == [1999, 2999, 999]
+        assert a == .Shutdown { restarts: 1 }
+        assert b == .Stopped { restarts: 0 }
+    }
+}
+
+@tag("vm")
+test "three levels: a crash at the top reaches the bottom, and shutdown runs in reverse" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.RestForOne, .{}, 2)
+        let boxes: Vec<std.sync.Channel<Msg>> = [std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8)]
+        let log = std.sync.Channel.new<u64>(0)
+        let exit = scope {
+            let top = fork { count(g, 0, 0, boxes[0], log) }
+            let branch = fork {
+                g.run_group(1, .OneForOne, .{}, 2, { (mid: leikari.Group) -> () =>
+                    scope {
+                        let one = fork { count(mid, 0, 1, boxes[1], log) }
+                        let low = fork {
+                            mid.run_group(1, .OneForOne, .{}, 2, { (low: leikari.Group) -> () => pair(low, 2, boxes, log) })
+                        }
+                        let _ = std.tasks.Task.join_ok(move one)
+                        let _ = std.tasks.Task.join_ok(move low)
+                    }
+                })
+            }
+            say(boxes, 3, .Add(5))
+            nap(20)
+            say(boxes, 0, .Boom)
+            nap(60)
+            say(boxes, 3, .Add(1))
+            nap(20)
+            g.shutdown()
+            let _ = std.tasks.Task.join_ok(move top)
+            std.tasks.Task.join_ok(move branch)
+        }
+        leikari.Group.release(move g)
+        for box in move boxes { std.sync.Channel.release(move box) }
+        let seen = std.sync.Channel.into_vec(move log)
+        assert exit == .Shutdown { restarts: 1 }
+        assert seen[0] == 3005
+        assert seen.contains(3001)
+        let n = seen.len()
+        assert [seen[n - 4], seen[n - 3], seen[n - 2], seen[n - 1]] == [3999, 2999, 1999, 999]
+    }
+}
+
+@tag("vm")
+test "a shutdown cuts a branch's backoff short" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (_, _, b) = tree(.OneForOne, .{ backoff_ns: 3600000 * MS }, { (g: leikari.Group, boxes: Vec<std.sync.Channel<Msg>>) -> () =>
+            say(boxes, 2, .Boom)
+            say(boxes, 2, .Boom)
+            nap(50)
+            g.shutdown()
+        })
+        assert b == .Shutdown { restarts: 0 }
+        assert std.sys.Clock.now() < 100 * MS
+    }
+}
+
+@tag("vm")
+test "cancelling the scope ends a branch and says so" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let exits = std.sync.Channel.new<leikari.Exit>(0)
+        let g = leikari.Group.new(.OneForOne, .{}, 1)
+        let boxes: Vec<std.sync.Channel<Msg>> = [std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8)]
+        let log = std.sync.Channel.new<u64>(0)
+        scope {
+            let branch = fork {
+                let _ = exits.send(g.run_group(0, .OneForOne, .{}, 2, { (inner: leikari.Group) -> () => pair(inner, 0, boxes, log) }))
+            }
+            nap(20)
+            std.tasks.Task.cancel(move branch)
+        }
+        leikari.Group.release(move g)
+        for box in move boxes { std.sync.Channel.release(move box) }
+        std.sync.Channel.release(move log)
+        assert std.sync.Channel.into_vec(move exits) == [leikari.Exit.Cancelled { restarts: 0 }]
+    }
+}
+
+@timeout(ms: 20000)
+test "on real threads: cancelling the scope ends a branch that backs off" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let g = leikari.Group.new(.OneForOne, .{ backoff_ns: 3600000 * MS }, 1)
+        let boxes: Vec<std.sync.Channel<Msg>> = [std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8)]
+        let log = std.sync.Channel.new<u64>(0)
+        let from = std.sys.Clock.now()
+        let exit = scope {
+            let branch = fork {
+                g.run_group(0, .OneForOne, .{ max_restarts: 0 }, 2, { (inner: leikari.Group) -> () => pair(inner, 0, boxes, log) })
+            }
+            say(boxes, 1, .Boom)
+            nap(50)
+            std.tasks.CancelToken.cancel(std.tasks.scope_token())
+            std.tasks.Task.join_ok(move branch)
+        }
+        leikari.Group.release(move g)
+        for box in move boxes { std.sync.Channel.release(move box) }
+        std.sync.Channel.release(move log)
+        assert exit == .Cancelled { restarts: 0 }
+        assert std.sys.Clock.now() - from < 10000 * MS
+    }
+}
+
+@tag("vm")
+test "three levels: a message sent right after a crash at the top meets no old state at the bottom" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForAll, .{}, 2)
+        let boxes: Vec<std.sync.Channel<Msg>> = [std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8)]
+        let log = std.sync.Channel.new<u64>(0)
+        scope {
+            let top = fork {
+                g.run(0, boxes[0], { => () }, { (mut _s: (), move m: Msg) -> leikari.Step =>
+                    if m is .Boom { return leikari.Step.Crash { reason: "boom" } }
+                    say(boxes, 1, m)
+                    leikari.Step.Continue
+                })
+            }
+            let branch = fork {
+                g.run_group(1, .OneForOne, .{}, 2, { (mid: leikari.Group) -> () =>
+                    scope {
+                        let low = fork {
+                            mid.run_group(0, .OneForOne, .{}, 2, { (low: leikari.Group) -> () => pair(low, 1, boxes, log) })
+                        }
+                        let other = fork { count(mid, 1, 3, boxes[3], log) }
+                        let _ = std.tasks.Task.join_ok(move low)
+                        let _ = std.tasks.Task.join_ok(move other)
+                    }
+                })
+            }
+            say(boxes, 1, .Add(5))
+            // As with two levels: the actor next looks up at 15 ms by itself.
+            nap(11)
+            say(boxes, 0, .Boom)
+            say(boxes, 0, .Add(1))
+            nap(60)
+            g.shutdown()
+            let _ = std.tasks.Task.join_ok(move top)
+            let _ = std.tasks.Task.join_ok(move branch)
+        }
+        leikari.Group.release(move g)
+        for box in move boxes { std.sync.Channel.release(move box) }
+        let seen: Vec<u64> = []
+        for note in move std.sync.Channel.into_vec(move log) { if note % 1000 != 999 { seen.push(note) } }
+        assert seen == [1005, 1001]
+    }
+}

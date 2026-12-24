@@ -36,6 +36,9 @@ Typed mailboxes, request/reply, restart policies and supervision. An actor is on
 
 - A nested pattern in one arm makes another arm's payload a view, so it cannot leave the function: `match move ch.recv_timeout(ns) { .Ok(v) => .Ok(move v), .Err(.Timeout) => .. }`. Bind it instead: `.Err(why) => if why is .Timeout ..`. (This is why `ask` once needed `R: std.Clone`.)
 - A `Mutex.with` block cannot move a generic value in or out (`block_expand`, `view_escapes`) and cannot use services. A channel of capacity 1 can hold such a value.
+- A `with` block written directly inside another `Mutex.with` is refused (`unsupported construct: malformed`), and only by `blood test`: `a.with { mut x => b.with { mut y => .. } }`. Put the inner one in a function that takes `mut x`.
+- A struct may hold a `view` of another of its own type (`up: Option<view Group>`) and still be lent to a `fork`. No `Shared` is needed for a parent link.
+- `std.tasks.scope_cancelled()` is always false on the VM, so deterministic tests cannot see what depends on it. Blocked `recv` and `send` calls do wake there.
 - A `linear struct` of ours cannot be lent to a `fork` (`worker_violation`). A plain struct that holds a `Channel` can, and is linear through that field anyway.
 - `match move` on a `linear enum` wrapper does not consume it when the payload is `Copy` (`linear_not_consumed`). A plain enum works.
 - Two closures passed to one call cannot both change the same local (`call_aliases`).

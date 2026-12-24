@@ -67,12 +67,12 @@ fn rebuild(mut w: World, child: u64) {
     if w.hand[child].is_some() { w.hand[child] = .Some(false) }
 }
 
-fn look(m: Supervision, mut w: World, child: u64) -> leikari.Pulse {
+fn look(m: Supervision, mut w: World, child: u64, in_hand: bool) -> leikari.Pulse {
     let stopping = w.roster.stopping
     match m.mutant {
         .LeavesInAnyOrder if stopping => .Leave,
         .LeavesBeforeRebuilding if w.roster.may_leave(child) => .Leave,
-        _ => w.roster.look(child),
+        _ => w.roster.look(child, in_hand),
     }
 }
 
@@ -127,7 +127,7 @@ impl verify.Model<World, Act> for Supervision {
         match a {
             .Look(_) => {
                 if busy { return .None }
-                match look(m, mut next, child) {
+                match look(m, mut next, child, false) {
                     .Go => {},
                     .Rebuild => rebuild(mut next, child),
                     .Leave => {
@@ -146,7 +146,7 @@ impl verify.Model<World, Act> for Supervision {
             .Handle(_) => {
                 let .Some(sent_since) = w.hand[child] else { return .None }
                 next.hand[child] = .None
-                if m.mutant != .LooksOnlyBeforeWaiting && look(m, mut next, child) == .Rebuild {
+                if m.mutant != .LooksOnlyBeforeWaiting && look(m, mut next, child, true) == .Rebuild {
                     rebuild(mut next, child)
                 }
                 next.stale = next.old[child] && sent_since

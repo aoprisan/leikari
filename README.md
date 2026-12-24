@@ -9,7 +9,7 @@ The name: Icelandic for "actor" or "player".
 ## Limits
 
 - **Traps are not supervised.** A trap (overflow, index out of bounds, a failed `assert`) aborts the whole process and skips `defer`. Supervision covers `Step.Crash` and scope cancellation, nothing else.
-- **`run` and `Group` use one OS thread per actor.** Plan for dozens. Blood 0.0.22 allows 254 threads on a 4-CPU machine and gives each an 8 MiB stack. `Pool` runs many actors on few threads.
+- **`run` and `Group` use one OS thread per actor, and one more per nested group.** Plan for dozens. Blood 0.0.22 allows 254 threads on a 4-CPU machine and gives each an 8 MiB stack. `Pool` runs many actors on few threads.
 - **The message that crashes an actor is gone.** It is not redelivered.
 - **A timed-out `ask` has an unknown outcome.** The actor may still act on it. Only `Full` and `Undelivered` mean that it never saw the request.
 - **Everything ends with its scope.** There is no global actor system, no detached actor, no actor registry, no clustering and no persistence.
@@ -46,6 +46,7 @@ let unread = std.sync.Channel.into_vec(move mailbox)
 | `ask`, `answer` | Request and reply with one deadline. Forgetting to answer does not compile |
 | `Policy` | Restarts allowed per window, exponential backoff, a cap, optional jitter |
 | `Group` | Several children under one restart limit: one-for-one, one-for-all or rest-for-one, shutdown in reverse order |
+| `Group.run_group` | A whole group as one child of another: a supervision tree |
 | `Pool` | Many actors of one kind on a fixed number of threads |
 
 The caller owns mailboxes and timers and gets back whatever was not handled.

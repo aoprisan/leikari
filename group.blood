@@ -34,6 +34,8 @@ struct Roster {
     /// Children that have to start over because of a sibling and have not yet done so.
     outdated: Vec<bool>,
     stopping: bool,
+    /// Set in a nested group once the group above wants it to start over.
+    renewed: bool,
 }
 
 fn Roster.new(strategy: Strategy, children: u64) -> Roster {
@@ -43,7 +45,7 @@ fn Roster.new(strategy: Strategy, children: u64) -> Roster {
         seats.push(.Empty)
         outdated.push(false)
     }
-    Roster { strategy, seats, history: Restarts.new(), outdated, stopping: false }
+    Roster { strategy, seats, history: Restarts.new(), outdated, stopping: false, renewed: false }
 }
 
 /// Seats a child. False if the seat was used before.
@@ -66,9 +68,9 @@ fn Roster.may_leave(r: Roster, child: u64) -> bool {
 }
 
 /// What `child` has to do now. Rebuilding comes before leaving, so a message already in hand never
-/// meets stale state.
-fn Roster.look(mut r: Roster, child: u64) -> Pulse {
-    if r.outdated[child] {
+/// meets stale state. Without one, a child of a group that shuts down builds no state just to drop it.
+fn Roster.look(mut r: Roster, child: u64, in_hand: bool) -> Pulse {
+    if r.outdated[child] && (in_hand || !r.stopping) {
         r.outdated[child] = false
         return .Rebuild
     }
@@ -81,9 +83,7 @@ fn Roster.crash(mut r: Roster, child: u64, policy: Policy, now: u64) -> Ruling {
     if r.stopping { return .Leave }
     match r.history.crash(policy, now) {
         .Some(wait_ns) => {
-            for other in 0..r.seats.len() {
-                if r.seats[other] == .Running && r.strategy.restarts(child, other) { r.outdated[other] = true }
-            }
+            for other in 0..r.seats.len() { if r.strategy.restarts(child, other) { r.outdate(other) } }
             // The child that crashed starts over by itself, not at its next look.
             r.outdated[child] = false
             .Restart { wait_ns }
@@ -92,13 +92,37 @@ fn Roster.crash(mut r: Roster, child: u64, policy: Policy, now: u64) -> Ruling {
     }
 }
 
+fn Roster.outdate(mut r: Roster, child: u64) { if r.seats[child] == .Running { r.outdated[child] = true } }
+
+/// Passes what `up` wants from its child `seat` on to `r`, the group nested there. If `seat` has to
+/// start over, `r` ends so that it can be started anew, and until then nobody in it uses old state.
+fn Roster.follow(mut r: Roster, mut up: Roster, seat: u64) {
+    if up.outdated[seat] {
+        up.outdated[seat] = false
+        r.renewed = true
+        r.stopping = true
+        for child in 0..r.seats.len() { r.outdate(child) }
+    }
+    if up.may_leave(seat) { r.stopping = true }
+}
+
+/// What happens to child `seat` after the group nested there has ended without giving up.
+fn Roster.resume(mut r: Roster, seat: u64, renewed: bool) -> Pulse {
+    if r.may_leave(seat) { return .Leave }
+    let again = renewed || r.outdated[seat]
+    r.outdated[seat] = false
+    if again { .Rebuild } else { .Go }
+}
+
 /// Several actors supervised together. Each child is one [[Group.run]] in a `fork` of its own:
 ///
 /// ```blood
 /// let group = leikari.Group.new(.OneForAll, .{}, children: 2)
 /// scope {
-///     let _db = fork { group.run(0, db_mailbox, open_db, on_db) }
-///     let _api = fork { group.run(1, api_mailbox, new_api, on_api) }
+///     let db = fork { group.run(0, db_mailbox, { => .. }, { (mut s: Db, move m: DbMsg) -> leikari.Step => .. }) }
+///     let api = fork { group.run(1, api_mailbox, { => .. }, { (mut s: Api, move m: ApiMsg) -> leikari.Step => .. }) }
+///     let _ = std.tasks.Task.join_ok(move db)
+///     let _ = std.tasks.Task.join_ok(move api)
 /// }
 /// ```
 ///
@@ -113,21 +137,31 @@ fn Roster.crash(mut r: Roster, child: u64, policy: Policy, now: u64) -> Ruling {
 ///   the old state. It does not wait for the backoff of the child that crashed, or for its `init`.
 /// - A child that ends on its own (`Stop`, or a closed mailbox) is not restarted and does not
 ///   affect the others.
+/// - A child can be a whole group: see [[Group.run_group]].
 ///
 /// A waiting child looks for restarts and shutdown every 5 ms.
 pub struct Group {
     priv roster: std.sync.Mutex<Roster>,
     priv policy: Policy,
+    /// The exit of a child that ends the whole group: `GaveUp`, or `Cancelled`, which wins.
+    priv end: std.sync.Mutex<Option<Exit>>,
+    /// The group this one is nested in, and its number there.
+    priv up: Option<view Group>,
+    priv seat: u64,
 }
 
 pub fn Group.new(strategy: Strategy, policy: Policy, children: u64) -> Group {
-    Group { roster: std.sync.Mutex.new(Roster.new(strategy, children)), policy }
+    Group {
+        roster: std.sync.Mutex.new(Roster.new(strategy, children)), policy,
+        end: std.sync.Mutex.new(Option<Exit>.None), up: .None, seat: 0,
+    }
 }
 
 /// Ends the group. Call it once all children have ended.
 pub fn Group.release(move g: Group) {
-    let Group { roster, .. } = move g
+    let Group { roster, end, .. } = move g
     let _ = std.sync.Mutex.into_inner(move roster)
+    let _ = std.sync.Mutex.into_inner(move end)
 }
 
 /// Asks all children to end, last one first. Returns at once: the scope's end waits for them.
@@ -147,9 +181,9 @@ pub fn Group.run<S, M: ?Discard + std.Portable>(
         || -> Got<M> { wait_briefly(mailbox) },
         |mut _s: S| -> Step { Step.Continue },
         |now: u64| -> Ruling { g.crashed(child, now) },
-        || -> Pulse { g.pulse(child) },
+        |in_hand: bool| -> Pulse { g.pulse(child, in_hand) },
     )
-    g.leave(child)
+    g.leave(child, exit)
     exit
 }
 
@@ -172,11 +206,89 @@ pub fn Group.run_timed<S, M: ?Discard + std.Portable>(
         || -> Got<M> { wait_timed(mailbox, timers, mut agenda, mut rest, idle_ns, .Some(LOOK_UP_NS)) },
         idle,
         |now: u64| -> Ruling { g.crashed(child, now) },
-        || -> Pulse { g.pulse(child) },
+        |in_hand: bool| -> Pulse { g.pulse(child, in_hand) },
     )
     agenda.finish(timers)
-    g.leave(child)
+    g.leave(child, exit)
     exit
+}
+
+/// Runs a whole group as child number `child`: a branch of a supervision tree.
+///
+/// `body` gets the new group, starts its `children`, and returns once they have ended:
+///
+/// ```blood
+/// let _ = group.run_group(1, .OneForAll, .{}, children: 2, { (line: leikari.Group) -> () =>
+///     scope {
+///         let reader = fork { line.run(0, ..) }
+///         let writer = fork { line.run(1, ..) }
+///         let _ = std.tasks.Task.join_ok(move reader)
+///         let _ = std.tasks.Task.join_ok(move writer)
+///     }
+/// })
+/// ```
+///
+/// - If the inner group gives up, that is one crash of `child` in the outer group, whose policy and
+///   strategy then decide. A restart calls `body` again with a new group and a clean history.
+/// - If a sibling's crash restarts `child`, the inner group shuts down in reverse order and `body`
+///   is called again. None of its actors handles anything sent after the crash on old state.
+/// - Keep mailboxes and timers outside `body`, so that what is queued outlives a restart.
+/// - Ends with `Stopped` if all inner children ended by themselves, or `body` shut its group down.
+pub fn Group.run_group(
+    g: Group,
+    child: u64,
+    strategy: Strategy,
+    policy: Policy,
+    children: u64,
+    body: |Group| -> () from {},
+) -> Exit needs { std.sys.Clock } {
+    g.enter(child)
+    let exit = g.branch(child, strategy, policy, children, body)
+    g.leave(child, exit)
+    exit
+}
+
+fn Group.branch(
+    g: Group,
+    child: u64,
+    strategy: Strategy,
+    policy: Policy,
+    children: u64,
+    body: |Group| -> () from {},
+) -> Exit needs { std.sys.Clock } {
+    let restarts: u64 = 0
+    loop {
+        let inner = Group {
+            roster: std.sync.Mutex.new(Roster.new(strategy, children)), policy,
+            end: std.sync.Mutex.new(Option<Exit>.None), up: .Some(g), seat: child,
+        }
+        body(inner)
+        let Group { roster, end, .. } = move inner
+        let renewed = std.sync.Mutex.into_inner(move roster).renewed
+        match move std.sync.Mutex.into_inner(move end) {
+            .Some(.GaveUp { reason, .. }) => match g.crashed(child, std.sys.Clock.now()) {
+                .GiveUp => { return .GaveUp { restarts, reason: move reason } },
+                .Leave => { return .Shutdown { restarts } },
+                .Restart { wait_ns } => {
+                    let ended = back_off(wait_ns, restarts, |in_hand: bool| -> Pulse { g.pulse(child, in_hand) })
+                    if ended is .Some(exit) { return exit.clone() }
+                },
+            },
+            .Some(_) => { return .Cancelled { restarts } },
+            .None => {
+                if std.tasks.scope_cancelled() { return .Cancelled { restarts } }
+                g.follow()
+                let next = g.roster.with { mut r => r.resume(child, renewed) }
+                match next {
+                    .Go => { return .Stopped { restarts } },
+                    .Leave => { return .Shutdown { restarts } },
+                    .Rebuild => {},
+                }
+            },
+        }
+        restarts = restarts + 1
+        continue()
+    }
 }
 
 fn Group.enter(g: Group, child: u64) {
@@ -184,14 +296,35 @@ fn Group.enter(g: Group, child: u64) {
     assert seated
 }
 
-fn Group.leave(g: Group, child: u64) { g.roster.with { mut r => r.exit(child) } }
+fn Group.leave(g: Group, child: u64, exit: Exit) {
+    let cancelled = exit is .Cancelled { .. }
+    if cancelled || exit is .GaveUp { .. } {
+        g.end.with { mut end => if cancelled || end.is_none() { end = .Some(exit.clone()) } }
+    }
+    g.roster.with { mut r => r.exit(child) }
+}
+
+/// Learns what the groups above want, outermost first. Locks are always taken from the top down.
+fn Group.follow(g: Group) {
+    if g.up is .Some(above) {
+        above.follow()
+        let seat = g.seat
+        above.roster.with { mut up => g.follow_seat(mut up, seat) }
+    }
+}
+
+fn Group.follow_seat(g: Group, mut up: Roster, seat: u64) { g.roster.with { mut r => r.follow(mut up, seat) } }
 
 fn Group.crashed(g: Group, child: u64, now: u64) -> Ruling {
+    g.follow()
     let policy = g.policy
     g.roster.with { mut r => r.crash(child, policy, now) }
 }
 
-fn Group.pulse(g: Group, child: u64) -> Pulse { g.roster.with { mut r => r.look(child) } }
+fn Group.pulse(g: Group, child: u64, in_hand: bool) -> Pulse {
+    g.follow()
+    g.roster.with { mut r => r.look(child, in_hand) }
+}
 
 /// [[wait_message]] that gives up after a moment so a group child can look up.
 fn wait_briefly<M: ?Discard + std.Portable>(mailbox: std.sync.Channel<M>) -> Got<M> {

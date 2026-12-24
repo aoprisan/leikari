@@ -116,7 +116,12 @@ test "a timer that is always due does not starve the mailbox" (seed: u64) {
         let exit = leikari.run_timed(mailbox, timers, .{}, .None, { => () },
             { (mut _s: (), move m: Msg) -> leikari.Step =>
                 match m {
-                    .Boom => { spins = spins + 1; timers.after(0, .Boom); leikari.Step.Continue },
+                    .Boom => {
+                        spins = spins + 1
+                        timers.after(0, .Boom)
+                        // Ends a starved actor, so that the test fails instead of running forever.
+                        if spins > 20 { leikari.Step.Stop } else { leikari.Step.Continue }
+                    },
                     .Quit => leikari.Step.Stop,
                     _ => leikari.Step.Continue,
                 }
