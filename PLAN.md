@@ -1,6 +1,6 @@
 # Plan
 
-Milestones 1 to 6 and 8 to 17 are done. Of 7, everything but the tag `v0.1.0` is.
+Milestones 1 to 6 and 8 to 18 are done. Of 7, everything but the tag `v0.1.0` is.
 
 1. **Harden the seed.** Review the API. Add tests for scope cancellation, a full mailbox, an `ask` that times out, and a late answer. Make `ask`'s timeout cover the send as well, or explain in an ADR why not.
 2. **Model the restart logic.** A `verify` model of crash, restart, give up and clock movement. Invariants: never more than `max_restarts` in a window, and `GaveUp` is final. Add a deliberately broken variant that the model must catch.
@@ -19,5 +19,6 @@ Milestones 1 to 6 and 8 to 17 are done. Of 7, everything but the tag `v0.1.0` is
 15. **Restart on request.** Fresh state for a child, and those that depend on it, without a crash.
 16. **Ending one child.** While the rest of the group goes on.
 17. **Starting a child again.** A new child may take the number of one that has ended.
+18. **Single pool actors.** Restart or stop one, and revive one that gave up.
 
 Out of scope: clustering, remote actors, persistence, hot reload.

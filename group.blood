@@ -432,7 +432,8 @@ fn Group.branch(
 /// - A shutdown that has reached `child` ends the workers after the message in hand and leaves the pool
 ///   open. What was not handled is in the reports of [[Pool.finish]]. Close the pool first to have
 ///   everything handled: then this ends with `Closed`.
-/// - A pool actor that gives up ends alone, by the pool's own policy. That is no crash of `child`.
+/// - A pool actor that gives up ends alone, by the pool's own policy. That is no crash of `child`, and a
+///   restart of `child` does not bring it back: [[Pool.restart]] does.
 /// - All crashes of pool actors are in the group's [[Group.next_crash]], with the actor's number last
 ///   in the path, and not in the pool's.
 /// - The pool belongs to the caller and outlives a restart of the group. Run it in one place at a time.

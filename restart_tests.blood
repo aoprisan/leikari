@@ -7,6 +7,9 @@ enum Msg { Add(u64), Slow(u64), Again, Boom }
 
 fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ms * MS)) }
 
+/// Waits until `n` messages have been handled. A fixed time would do on a simulated clock only.
+fn handled(log: std.sync.Channel<u64>, n: u64) needs { std.sys.Clock } { while log.len() < n { nap(1) } }
+
 /// Counts, and notes `id * 1000 + total` after every message.
 fn count(g: leikari.Group, seat: u64, id: u64, mailbox: std.sync.Channel<Msg>, log: std.sync.Channel<u64>) -> leikari.Exit needs { std.sys.Clock } {
     g.run(seat, mailbox, { => 0u64 }, { (mut n: u64, move m: Msg) -> leikari.Step =>
@@ -31,11 +34,11 @@ fn restart_the_middle(strategy: leikari.Strategy) -> (Vec<u64>, Vec<leikari.Exit
         let a = fork { count(g, 0, 0, boxes[0], log) }
         let b = fork { count(g, 1, 1, boxes[1], log) }
         let c = fork { count(g, 2, 2, boxes[2], log) }
-        for child in 0u64..3 { let _ = boxes[child].send(.Add(5)); nap(1) }
+        for child in 0u64..3 { let _ = boxes[child].send(.Add(5)); handled(log, child + 1) }
         // All wait now, and look up by themselves only later: the messages must do it.
         nap(1)
         assert g.restart(1)
-        for child in 0u64..3 { let _ = boxes[child].send(.Add(1)); nap(20) }
+        for child in 0u64..3 { let _ = boxes[child].send(.Add(1)); handled(log, child + 4) }
         g.shutdown()
         assert !g.restart(1)
         [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c)]

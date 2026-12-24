@@ -7,6 +7,9 @@ enum Msg { Add(u64), Slow(u64), Boom }
 
 fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ms * MS)) }
 
+/// Waits until `n` messages have been handled. A fixed time would do on a simulated clock only.
+fn handled(log: std.sync.Channel<u64>, n: u64) needs { std.sys.Clock } { while log.len() < n { nap(1) } }
+
 fn shut(restarts: u64) -> leikari.Exit { .Shutdown { restarts } }
 
 /// Counts, and notes `id * 1000 + total` after every message.
@@ -31,10 +34,12 @@ fn stop_the_first() needs { std.sys.Clock, std.tasks.Tasks } {
     let (x, y) = scope {
         let ta = fork { count(g, 0, 0, a, log) }
         let tb = fork { count(g, 1, 1, b, log) }
-        let _ = a.send(.Slow(60))
+        let _ = a.send(.Slow(200))
         let _ = a.send(.Add(7))
         let _ = b.send(.Add(5))
-        nap(30)
+        handled(log, 1)
+        // Only child 0 is ever at it for this long.
+        while g.busy(5 * MS).is_empty() { nap(1) }
         assert g.stop(0)
         assert g.stop(0)
         // Nobody ever sat there.
@@ -46,7 +51,7 @@ fn stop_the_first() needs { std.sys.Clock, std.tasks.Tasks } {
         assert !g.stop(0)
         let _ = b.send(.Boom)
         let _ = b.send(.Add(2))
-        nap(30)
+        handled(log, 4)
         g.shutdown()
         assert !g.stop(1)
         (move x, std.tasks.Task.join_ok(move tb))
@@ -167,7 +172,7 @@ fn plug_in_again() needs { std.sys.Clock, std.tasks.Tasks } {
         for round in 1u64..=3 {
             let tb = fork { count(g, 1, round, b, log) }
             let _ = b.send(.Add(5))
-            nap(20)
+            handled(log, 2 * round - 1)
             assert g.stop(1)
             assert std.tasks.Task.join_ok(move tb) == shut(0)
             assert !g.stop(1) && !g.restart(1)
@@ -175,10 +180,10 @@ fn plug_in_again() needs { std.sys.Clock, std.tasks.Tasks } {
             let _ = b.send(.Add(1))
         }
         let _ = a.send(.Add(3))
-        nap(20)
+        handled(log, 6)
         // The limit is the group's and outlives its children: the second crash is one too many.
         let _ = a.send(.Boom)
-        nap(20)
+        while g.next_crash() is .None { nap(1) }
         let tb = fork { count(g, 1, 4, b, log) }
         let _ = b.send(.Boom)
         assert std.tasks.Task.join_ok(move tb) == .GaveUp { restarts: 0, reason: "boom" }

@@ -8,7 +8,7 @@
 
 **Shutdown** ends the workers and leaves the pool open, just as it leaves mailboxes alone. What was not handled is in the reports. To have it handled, close the pool first.
 
-**A pool actor that gives up is no crash of the seat.** One bad actor among thousands should not restart the rest, and its mailbox is closed for good, so a restart could not bring it back. It is in the crash log.
+**A pool actor that gives up is no crash of the seat.** One bad actor among thousands should not restart the rest. It is in the crash log, and `Pool.restart` can revive it, see ADR 16.
 
 **The pool outlives a restart of its branch**, as mailboxes do. It counts up a generation whenever it is started, so state from before does not carry over.
 

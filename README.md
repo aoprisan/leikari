@@ -53,6 +53,7 @@ let unread = std.sync.Channel.into_vec(move mailbox)
 | `Pool` | Many actors of one kind on a fixed number of threads, with timers (`send_after`) |
 | `Group.restart` | Fresh state for a child on request, without a crash |
 | `Group.stop` | Ends one child while the others go on. A new one can take its number later |
+| `Pool.restart`, `Pool.stop` | The same for one pool actor. A restart also revives one that has ended |
 | `Group.busy` | Who has been in a handler for how long, to find stuck actors in a tree |
 | `Group.next_crash`, `Pool.next_crash` | Who crashed, when, why and what followed: the latest 256, for a whole tree of groups |
 
