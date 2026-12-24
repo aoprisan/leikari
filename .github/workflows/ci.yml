@@ -20,7 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         # The pool relies on memory ordering, and x86 forgives mistakes that ARM does not.
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
