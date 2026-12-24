@@ -1,0 +1,86 @@
+namespace leikari
+
+/// Why an `ask` has no answer.
+pub enum AskError<M> {
+    /// The mailbox was closed, or the scope was cancelled while waiting for room. The actor never
+    /// saw the request. It comes back so the caller can dispose of it.
+    Undelivered { msg: M },
+    /// The mailbox stayed full until the timeout. The actor never saw the request, so sending it
+    /// again is safe.
+    Full { msg: M },
+    /// The actor released the reply handle without answering, for example because it crashed.
+    NoReply,
+    /// No answer in time. The actor may still handle the request: a timed-out ask has an
+    /// unknown outcome, so do not blindly retry anything that is not idempotent.
+    Timeout,
+}
+
+/// The longest pause between two looks at a full mailbox.
+const ROOM_POLL_NS: u64 = 1000000
+
+/// Sends a request and waits for one reply. `make` puts the reply handle into the message. The
+/// handle is linear, so a handler that neither answers nor releases it does not compile.
+///
+/// `timeout_ns` covers the whole exchange: waiting for room in a full mailbox and then waiting for
+/// the reply.
+pub fn ask<M: ?Discard + std.Portable, R: std.Portable>(
+    mailbox: std.sync.Channel<M>,
+    timeout_ns: u64,
+    make: |move std.sync.Sink<R>| -> M from {},
+) -> Result<R, AskError<M>> {
+    let started = std.sync.wait_clock_ns()
+    let reply = std.sync.Channel.new<R>(1)
+    let sent = send_within(mailbox, make(move reply.sink()), started, timeout_ns)
+    let answer: Result<R, AskError<M>> = match move sent {
+        .Ok(_) => match move reply.recv_timeout(left_of(started, timeout_ns)) {
+            .Ok(value) => .Ok(move value),
+            // Not `.Err(.Timeout)`: on 0.0.22 a nested pattern here makes `value` a mere view.
+            .Err(why) => if why is .Timeout { .Err(.Timeout) } else { .Err(.NoReply) },
+        },
+        .Err(.Full { item }) => .Err(.Full { msg: move item }),
+        .Err(.Closed { item }) => .Err(.Undelivered { msg: move item }),
+    }
+    std.sync.Channel.release(move reply)
+    answer
+}
+
+/// Sends with a deadline, which `Channel` does not offer in Blood 0.0.22: it tries, pauses and
+/// tries again. An actor that is woken by a freed slot can be overtaken by a plain `send`.
+priv fn send_within<M: ?Discard + std.Portable>(
+    mailbox: std.sync.Channel<M>,
+    move msg: M,
+    started: u64,
+    timeout_ns: u64,
+) -> Result<(), std.sync.SendError<M>> {
+    // Nothing is ever sent here. Waiting on it is a pause that also ends when the scope is cancelled.
+    let pause = std.sync.Channel.new<bool>(1)
+    let held = move msg
+    let nap: u64 = 20000
+    let sent = loop {
+        match move mailbox.try_send(move held) {
+            .Ok(_) => { break Result<(), std.sync.SendError<M>>.Ok(()) },
+            .Err(.Closed { item }) => { break Result<(), std.sync.SendError<M>>.Err(.Closed { item: move item }) },
+            .Err(.Full { item }) => { held = move item },
+        }
+        let left = left_of(started, timeout_ns)
+        if left == 0 { break Result<(), std.sync.SendError<M>>.Err(.Full { item: move held }) }
+        if pause.recv_timeout(std.num.min(nap, left)) is .Err(.Closed) {
+            break Result<(), std.sync.SendError<M>>.Err(.Closed { item: move held })
+        }
+        nap = std.num.min(nap * 2, ROOM_POLL_NS)
+        continue()
+    }
+    std.sync.Channel.release(move pause)
+    sent
+}
+
+priv fn left_of(started: u64, timeout_ns: u64) -> u64 {
+    let spent = std.sync.wait_clock_ns() - started
+    if spent >= timeout_ns { 0 } else { timeout_ns - spent }
+}
+
+/// Answers an `ask` and gives the handle back. A caller that already timed out is ignored.
+pub fn answer<R: std.Portable>(move to: std.sync.Sink<R>, move value: R) {
+    let _ = to.send(move value)
+    std.sync.Sink.release(move to)
+}

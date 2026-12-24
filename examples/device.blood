@@ -1,0 +1,108 @@
+/// A supervised device connection that reconnects.
+///
+/// Two actors in one group. `store` keeps the last reading. `device` holds a connection, polls it
+/// on a timer and passes readings on. The connection drops now and then: `device` crashes, waits
+/// a little longer each time, and starts over with a fresh connection. `store` never notices.
+namespace leikari_examples.device
+
+const MS: u64 = 1000000
+
+enum StoreMsg { Reading(u64), Last { to: std.sync.Sink<u64> } }
+
+@derive(Copy)
+enum DeviceMsg { Poll }
+
+/// Stands in for a real connection. It drops on every fourth read.
+struct Connection { reads: u64 }
+
+fn Connection.read(mut c: Connection, tick: u64) -> Option<u64> {
+    c.reads = c.reads + 1
+    if c.reads == 4 { .None } else { .Some(20 + tick % 5) }
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    // A closed terminal is no reason to stop the actors.
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+fn drop_unread(move m: StoreMsg) {
+    match move m { .Reading(_) => {}, .Last { to } => std.sync.Sink.release(move to) }
+}
+
+fn run_store(group: leikari.Group, mailbox: std.sync.Channel<StoreMsg>) -> leikari.Exit needs { std.sys.Clock } {
+    group.run(0, mailbox, { => 0u64 }, { (mut last: u64, move m: StoreMsg) -> leikari.Step =>
+        match move m {
+            .Reading(v) => { last = v },
+            .Last { to } => leikari.answer(move to, last),
+        }
+        leikari.Step.Continue
+    })
+}
+
+fn run_device(
+    group: leikari.Group,
+    mailbox: std.sync.Channel<DeviceMsg>,
+    timers: leikari.Timers<DeviceMsg>,
+    store: std.sync.Channel<StoreMsg>,
+) -> leikari.Exit needs { std.sys.Clock, std.sys.Stdio } {
+    let tick: u64 = 0
+    group.run_timed(1, mailbox, timers, .None,
+        { =>
+            say("device: connected")
+            Connection { reads: 0 }
+        },
+        { (mut c: Connection, move _m: DeviceMsg) -> leikari.Step =>
+            // Set the next poll first: a crash below must not end the polling.
+            timers.after(50 * MS, .Poll)
+            tick = tick + 1
+            let .Some(v) = c.read(tick) else {
+                say("device: connection lost, starting over")
+                return leikari.Step.Crash { reason: "connection lost" }
+            }
+            say("device: read $v")
+            // Never block on a full store: this reading is stale by the next poll anyway.
+            match move store.try_send(.Reading(v)) {
+                .Ok(_) => {},
+                .Err(.Full { item } | .Closed { item }) => drop_unread(move item),
+            }
+            leikari.Step.Continue
+        },
+        { (mut _c: Connection) -> leikari.Step => leikari.Step.Continue })
+}
+
+fn last_reading(store: std.sync.Channel<StoreMsg>) -> Option<u64> {
+    match move leikari.ask(store, 1000 * MS, { (move to: std.sync.Sink<u64>) -> StoreMsg => StoreMsg.Last { to: move to } }) {
+        .Ok(v) => .Some(v),
+        .Err(.Undelivered { msg } | .Full { msg }) => { drop_unread(move msg); .None },
+        .Err(.NoReply | .Timeout) => .None,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let policy: leikari.Policy = .{ max_restarts: 5, window_ns: 10000 * MS, backoff_ns: 40 * MS, max_backoff_ns: 1000 * MS }
+        let policy = policy.jittered() ?? policy
+        let group = leikari.Group.new(.OneForOne, policy, 2)
+        let store = std.sync.Channel.new<StoreMsg>(8)
+        let device = std.sync.Channel.new<DeviceMsg>(1)
+        let timers = leikari.Timers.new<DeviceMsg>()
+        timers.after(0, .Poll)
+        let (last, a, b) = scope {
+            let a = fork { run_store(group, store) }
+            let b = fork { run_device(group, device, timers, store) }
+            std.sys.Clock.sleep(std.time.nanos(800 * MS))
+            let last = last_reading(store)
+            // The device goes first, then the store it depends on.
+            group.shutdown()
+            (last, std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b))
+        }
+        leikari.Group.release(move group)
+        std.sync.Channel.release(move device)
+        std.sync.Channel.close_drain(move store) { move m => drop_unread(move m) }
+        let unfired = leikari.Timers.into_vec(move timers).len()
+        say("last reading: ${last ?? 0}")
+        say("store: $a")
+        say("device: $b, with $unfired poll not fired")
+        if last is .Some(_) { 0 } else { 1 }
+    }
+}

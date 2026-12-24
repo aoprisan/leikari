@@ -1,0 +1,109 @@
+namespace leikari
+
+/// One message waiting for its time.
+struct Timer<M> { due: u64, seq: u64, msg: M }
+
+/// Messages an actor has sent itself for later. Like the mailbox, the caller owns it and lends it
+/// to [[run_timed]], so a timer that never fired is still there to drain with [[Timers.into_vec]].
+///
+/// The handler uses it by naming it: `timers.after(1000000, .Tick)`. Only that actor should set
+/// timers: one set from another task is not noticed until the actor's current wait ends.
+///
+/// A timer fires at or after its time, never before, and only between two messages. It is measured
+/// on the clock `Channel.recv_timeout` waits on, not on `std.sys.Clock`.
+///
+/// There is no cancel. Put a number in the message and ignore the ones that are out of date.
+pub struct Timers<M> {
+    /// Timers in the order they were set. While the actor runs, it holds the sorted ones itself.
+    priv set: std.sync.Channel<Timer<M>>,
+    priv next: std.sync.Atomic<u64>,
+}
+
+pub fn Timers.new<M: ?Discard + std.Portable>() -> Timers<M> {
+    Timers { set: std.sync.Channel.unbounded<Timer<M>>(), next: std.sync.Atomic.new(0u64) }
+}
+
+/// Delivers `msg` to the actor's handler once `delay_ns` have passed. Timers due at the same
+/// instant fire in the order they were set.
+pub fn Timers.after<M: ?Discard + std.Portable>(t: Timers<M>, delay_ns: u64, move msg: M) {
+    let now = std.sync.wait_clock_ns()
+    let due = if now > std.u64.MAX - delay_ns { std.u64.MAX } else { now + delay_ns }
+    t.put(Timer { due, seq: t.next.fetch_add(1, .Relaxed), msg: move msg })
+}
+
+/// The messages that never fired, soonest first.
+pub fn Timers.into_vec<M: ?Discard + std.Portable>(move t: Timers<M>) -> Vec<M> {
+    let Timers { set, .. } = move t
+    let agenda = Agenda.new<M>()
+    for timer in move std.sync.Channel.into_vec(move set) { agenda.add(move timer) }
+    let Agenda { pending } = move agenda
+    pending.reverse()
+    let out = Vec.new_linear<M>()
+    for timer in move pending {
+        let Timer { msg, .. } = move timer
+        out.push_linear(move msg)
+    }
+    out
+}
+
+priv fn Timers.put<M: ?Discard + std.Portable>(t: Timers<M>, move timer: Timer<M>) {
+    let held = move timer
+    loop {
+        match move t.set.try_send(move held) {
+            .Ok(_) => { return },
+            // Unreachable: the channel is unbounded and only `into_vec` ends it.
+            .Err(.Full { item } | .Closed { item }) => { held = move item },
+        }
+        continue()
+    }
+}
+
+/// A running actor's own view of its timers: sorted, and touched by nobody else.
+struct Agenda<M> {
+    /// Latest first, so the next one due is popped from the end.
+    pending: Vec<Timer<M>>,
+}
+
+fn Agenda.new<M: ?Discard + std.Portable>() -> Agenda<M> {
+    Agenda { pending: Vec.new_linear<Timer<M>>() }
+}
+
+/// Takes over the timers set since the last look.
+fn Agenda.collect<M: ?Discard + std.Portable>(mut a: Agenda<M>, t: Timers<M>) {
+    loop {
+        match move t.set.try_recv() {
+            .Ok(timer) => a.add(move timer),
+            .Err(_) => { return },
+        }
+        continue()
+    }
+}
+
+fn Agenda.add<M: ?Discard + std.Portable>(mut a: Agenda<M>, move timer: Timer<M>) {
+    a.pending.push_linear(move timer)
+    let i = a.pending.len_linear() - 1
+    while i > 0 && !a.fires_first(i, i - 1)  {
+        a.pending.swap(i - 1, i)
+        i = i - 1
+    }
+}
+
+/// Whether the timer at `i` fires before the one at `j`.
+fn Agenda.fires_first<M: ?Discard + std.Portable>(a: Agenda<M>, i: u64, j: u64) -> bool {
+    let all = a.pending.view_linear()
+    all[i].due < all[j].due || (all[i].due == all[j].due && all[i].seq < all[j].seq)
+}
+
+/// When the next timer is due.
+fn Agenda.next_due<M: ?Discard + std.Portable>(a: Agenda<M>) -> Option<u64> {
+    let n = a.pending.len_linear()
+    if n == 0 { .None } else { .Some(a.pending.view_linear()[n - 1].due) }
+}
+
+fn Agenda.pop<M: ?Discard + std.Portable>(mut a: Agenda<M>) -> Option<Timer<M>> { a.pending.try_pop() }
+
+/// Hands the timers that have not fired back to their owner.
+fn Agenda.finish<M: ?Discard + std.Portable>(move a: Agenda<M>, t: Timers<M>) {
+    let Agenda { pending } = move a
+    for timer in move pending { t.put(move timer) }
+}

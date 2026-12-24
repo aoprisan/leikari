@@ -1,0 +1,243 @@
+/// leikari: supervised actors on Blood's scoped tasks and channels.
+///
+/// An actor is one `run` call inside a `fork`: it owns its state, reads one mailbox and handles
+/// one message at a time. The caller owns the mailbox, so undelivered messages are never lost
+/// silently: drain them with `Channel.into_vec` or `Channel.close_drain`.
+namespace leikari
+
+/// What a handler wants to happen after one message.
+@derive(Eq, Show)
+pub enum Step {
+    Continue,
+    Stop,
+    /// A typed failure. State is discarded and rebuilt if the policy allows a restart.
+    /// Traps are not covered: they abort the process.
+    Crash { reason: str },
+}
+
+/// Why an actor ended. `restarts` counts how often its state was rebuilt.
+@derive(Eq, Show)
+pub enum Exit {
+    /// The handler returned `Stop`.
+    Stopped { restarts: u64 },
+    /// The mailbox was closed and emptied.
+    Closed { restarts: u64 },
+    /// The surrounding scope was cancelled while the actor waited. A message already queued is
+    /// still handled first; one that is not stays with the caller.
+    Cancelled { restarts: u64 },
+    /// One crash more than the policy allows.
+    GaveUp { restarts: u64, reason: str },
+    /// The actor's [[Group]] shut down.
+    Shutdown { restarts: u64 },
+}
+
+/// What a crash leads to.
+@derive(Copy, Eq)
+enum Ruling { Restart { wait_ns: u64 }, GiveUp, Leave }
+
+/// What the actor's group wants from it between two messages.
+@derive(Copy, Eq)
+enum Pulse { Go, Rebuild, Leave }
+
+/// What a wait between two messages ended with.
+enum Got<M> {
+    Message { msg: M },
+    /// Nothing arrived for as long as [[run_timed]]'s `idle_ns`.
+    Idle,
+    /// Nothing yet, but it is time to look up.
+    Quiet,
+    /// The mailbox is closed and empty, or the scope was cancelled.
+    Ended,
+}
+
+/// How often a waiting actor looks up to see whether something other than its mailbox needs it: a
+/// group that restarts or shuts down, or a scope cancelled during a backoff.
+const LOOK_UP_NS: u64 = 5000000
+
+/// Runs one actor until it stops, its mailbox closes, its scope is cancelled, or it crashes more
+/// often than `policy` allows. `init` builds fresh state at the start and after every restart. The
+/// message that caused a crash is not redelivered.
+pub fn run<S, M: ?Discard + std.Portable>(
+    mailbox: std.sync.Channel<M>,
+    policy: Policy,
+    init: () -> S from {},
+    receive: |mut S, move M| -> Step from {},
+) -> Exit needs { std.sys.Clock } {
+    let history = Restarts.new()
+    serve(
+        mailbox, init, receive,
+        || -> Got<M> { wait_message(mailbox) },
+        |mut _s: S| -> Step { Step.Continue },
+        |now: u64| -> Ruling { rule(history.crash(policy, now)) },
+        || -> Pulse { Pulse.Go },
+    )
+}
+
+/// [[run]] for an actor that needs the time: its handler can set [[Timers]], and `idle` runs
+/// whenever `idle_ns` pass without a message or a timer (`.None`: never).
+///
+/// - A due timer and a queued message take turns, so neither starves the other.
+/// - Pending timers survive a restart, just as queued messages do. A periodic timer that is to
+///   outlive a crash must be set again before anything that can crash.
+/// - Timers that have not fired when the actor ends stay in `timers`.
+pub fn run_timed<S, M: ?Discard + std.Portable>(
+    mailbox: std.sync.Channel<M>,
+    timers: Timers<M>,
+    policy: Policy,
+    idle_ns: Option<u64>,
+    init: () -> S from {},
+    receive: |mut S, move M| -> Step from {},
+    idle: |mut S| -> Step from {},
+) -> Exit needs { std.sys.Clock } {
+    let history = Restarts.new()
+    let rest = Rest.new()
+    let agenda = Agenda.new<M>()
+    let exit = serve(
+        mailbox, init, receive,
+        || -> Got<M> { wait_timed(mailbox, timers, mut agenda, mut rest, idle_ns, .None) },
+        idle,
+        |now: u64| -> Ruling { rule(history.crash(policy, now)) },
+        || -> Pulse { Pulse.Go },
+    )
+    agenda.finish(timers)
+    exit
+}
+
+fn rule(granted: Option<u64>) -> Ruling {
+    match granted { .Some(wait_ns) => .Restart { wait_ns }, .None => .GiveUp }
+}
+
+/// The one loop every kind of actor runs. `next` waits, `crashed` rules on a restart, and `pulse`
+/// says what the group wants.
+fn serve<S, M: ?Discard + std.Portable>(
+    mailbox: std.sync.Channel<M>,
+    init: () -> S from {},
+    receive: |mut S, move M| -> Step from {},
+    next: || -> Got<M> from { next },
+    idle: |mut S| -> Step from {},
+    crashed: |u64| -> Ruling from {},
+    pulse: || -> Pulse from {},
+) -> Exit needs { std.sys.Clock } {
+    let restarts: u64 = 0
+    let state = init()
+    loop {
+        match pulse() {
+            .Go => {},
+            .Rebuild => { state = init(); restarts = restarts + 1 },
+            .Leave => { return .Shutdown { restarts } },
+        }
+        let step: Step = match move next() {
+            .Message { msg } => {
+                // A sibling may have crashed while this actor waited. What it sent since must meet
+                // rebuilt state, so look again before handling. A shutdown waits for this message.
+                if pulse() is .Rebuild { state = init(); restarts = restarts + 1 }
+                receive(mut state, move msg)
+            },
+            .Idle => idle(mut state),
+            .Quiet => Step.Continue,
+            .Ended => {
+                return if mailbox.is_closed() { Exit.Closed { restarts } } else { Exit.Cancelled { restarts } }
+            },
+        }
+        match step {
+            .Continue => {},
+            .Stop => { return .Stopped { restarts } },
+            .Crash { reason } => match crashed(std.sys.Clock.now()) {
+                .GiveUp => { return .GaveUp { restarts, reason: reason.clone() } },
+                .Leave => { return .Shutdown { restarts } },
+                .Restart { wait_ns } => {
+                    let left = wait_ns
+                    while left > 0 {
+                        if std.tasks.scope_cancelled() { return .Cancelled { restarts } }
+                        if pulse() is .Leave { return .Shutdown { restarts } }
+                        let nap = std.num.min(left, LOOK_UP_NS)
+                        std.sys.Clock.sleep(std.time.nanos(nap))
+                        left = left - nap
+                    }
+                    state = init()
+                    restarts = restarts + 1
+                },
+            },
+        }
+        continue()
+    }
+}
+
+fn wait_message<M: ?Discard + std.Portable>(mailbox: std.sync.Channel<M>) -> Got<M> {
+    let msg = try { mailbox.recv()? } catch { std.sync.ChannelClosed {} => { return .Ended } }
+    .Message { msg: move msg }
+}
+
+/// Where an actor with timers stands between two waits.
+@derive(Copy)
+struct Rest {
+    /// When it last finished handling something.
+    since: u64,
+    fresh: bool,
+    /// Whose turn it is when both a timer and a message are ready.
+    timers_first: bool,
+}
+
+fn Rest.new() -> Rest { Rest { since: 0, fresh: true, timers_first: true } }
+
+/// Waits for a message, a due timer or the idle limit. `look_up_ns` bounds the wait and ends it
+/// with `Quiet`.
+fn wait_timed<M: ?Discard + std.Portable>(
+    mailbox: std.sync.Channel<M>,
+    timers: Timers<M>,
+    mut agenda: Agenda<M>,
+    mut rest: Rest,
+    idle_ns: Option<u64>,
+    look_up_ns: Option<u64>,
+) -> Got<M> {
+    let started = std.sync.wait_clock_ns()
+    agenda.collect(timers)
+    if rest.fresh { rest.since = started; rest.fresh = false }
+    loop {
+        let now = std.sync.wait_clock_ns()
+        // A cancelled scope fires no more timers, or one that sets itself again would keep the
+        // scope from ending.
+        let firing = !std.tasks.scope_cancelled()
+        let ready = match agenda.next_due() { .Some(at) => firing && at <= now, .None => false }
+        if ready && rest.timers_first {
+            if move agenda.pop() is .Some(timer) {
+                let Timer { msg, .. } = move timer
+                rest.timers_first = false
+                rest.fresh = true
+                return .Message { msg: move msg }
+            }
+        }
+        rest.timers_first = true
+        match move mailbox.try_recv() {
+            .Ok(msg) => { rest.fresh = true; return .Message { msg: move msg } },
+            .Err(why) => if why is .Closed { return .Ended },
+        }
+        if ready { continue() }
+
+        let wait = until(agenda.next_due(), now)
+        if idle_ns is .Some(limit) {
+            let quiet = now - rest.since
+            if quiet >= limit { rest.fresh = true; return .Idle }
+            wait = sooner(wait, limit - quiet)
+        }
+        if look_up_ns is .Some(limit) {
+            let spent = now - started
+            if spent >= limit { return .Quiet }
+            wait = sooner(wait, limit - spent)
+        }
+        let .Some(ns) = wait else { rest.fresh = true; return wait_message(mailbox) }
+        match move mailbox.recv_timeout(ns) {
+            .Ok(msg) => { rest.fresh = true; return .Message { msg: move msg } },
+            .Err(why) => if why is .Closed { return .Ended },
+        }
+        continue()
+    }
+}
+
+fn until(due: Option<u64>, now: u64) -> Option<u64> {
+    match due { .Some(at) => .Some(if at > now { at - now } else { 0 }), .None => .None }
+}
+
+fn sooner(wait: Option<u64>, other: u64) -> Option<u64> {
+    match wait { .Some(ns) => .Some(std.num.min(ns, other)), .None => .Some(other) }
+}

@@ -1,0 +1,83 @@
+namespace leikari.run_tests
+
+@derive(Copy)
+enum Msg { Add(u64), Boom, Quit }
+
+fn count(mailbox: std.sync.Channel<Msg>, policy: leikari.Policy) -> leikari.Exit needs { std.sys.Clock } {
+    leikari.run(mailbox, policy, { => 0u64 }, { (mut n: u64, move m: Msg) -> leikari.Step =>
+        match m {
+            .Add(k) => { n = n + k; leikari.Step.Continue },
+            .Boom => leikari.Step.Crash { reason: "boom" },
+            .Quit => leikari.Step.Stop,
+        }
+    })
+}
+
+@tag("vm")
+test "cancelling the scope ends a waiting actor and says so" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let mailbox = std.sync.Channel.new<Msg>(4)
+        let exit = scope {
+            let actor = fork { count(mailbox, .{}) }
+            std.sys.Clock.sleep(std.time.nanos(1000))
+            std.tasks.CancelToken.cancel(std.tasks.scope_token())
+            std.tasks.Task.join_ok(move actor)
+        }
+        let open = !std.sync.Channel.is_closed(mailbox)
+        std.sync.Channel.release(move mailbox)
+        assert exit == .Cancelled { restarts: 0 }
+        assert open
+    }
+}
+
+@timeout(ms: 20000)
+test "on real threads: cancelling the scope ends an actor that waits or backs off" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let idle = std.sync.Channel.new<Msg>(4)
+        let backing_off = std.sync.Channel.new<Msg>(4)
+        let _ = backing_off.send(.Boom)
+        let _ = backing_off.send(.Add(1))
+        let from = std.sys.Clock.now()
+        let (a, b) = scope {
+            let a = fork { count(idle, .{}) }
+            let b = fork { count(backing_off, .{ backoff_ns: 3600000000000 }) }
+            std.sys.Clock.sleep(std.time.nanos(30000000))
+            std.tasks.CancelToken.cancel(std.tasks.scope_token())
+            (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b))
+        }
+        let left = std.sync.Channel.into_vec(move backing_off).len()
+        std.sync.Channel.release(move idle)
+        assert a == .Cancelled { restarts: 0 }
+        assert b == .Cancelled { restarts: 0 }
+        assert left == 1
+        assert std.sys.Clock.now() - from < 10000000000
+    }
+}
+
+@tag("vm")
+test "a full mailbox makes the sender wait and loses nothing" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let mailbox = std.sync.Channel.new<Msg>(2)
+        let sum = std.sync.Atomic.new(0u64)
+        let exit = scope {
+            let actor = fork {
+                leikari.run(mailbox, .{}, { => () }, { (mut _s: (), move m: Msg) -> leikari.Step =>
+                    std.sys.Clock.sleep(std.time.nanos(100))
+                    if m is .Add(k) { let _ = sum.fetch_add(k, .Relaxed) }
+                    leikari.Step.Continue
+                })
+            }
+            for i in 1..=20 {
+                assert mailbox.send(.Add(i)) is .Ok(_)
+                assert mailbox.len() <= 2
+            }
+            std.sync.Channel.close(mailbox)
+            std.tasks.Task.join_ok(move actor)
+        }
+        std.sync.Channel.release(move mailbox)
+        assert exit == .Closed { restarts: 0 }
+        assert std.sync.Atomic.into_inner(move sum) == 210
+    }
+}

@@ -1,0 +1,177 @@
+namespace leikari.ask_tests
+
+linear enum Req { Bump, Get { to: std.sync.Sink<u64> }, Slow { ns: u64, to: std.sync.Sink<u64> } }
+
+fn dispose(move m: Req) {
+    match move m {
+        .Bump => {},
+        .Get { to } | .Slow { to, .. } => std.sync.Sink.release(move to),
+    }
+}
+
+fn post(mailbox: std.sync.Channel<Req>, move m: Req) -> bool {
+    match move mailbox.try_send(move m) {
+        .Ok(_) => true,
+        .Err(.Full { item } | .Closed { item }) => { dispose(move item); false },
+    }
+}
+
+fn serve(mailbox: std.sync.Channel<Req>) -> leikari.Exit needs { std.sys.Clock } {
+    leikari.run(mailbox, .{}, { => 0u64 }, { (mut n: u64, move m: Req) -> leikari.Step =>
+        match move m {
+            .Bump => { n = n + 1 },
+            .Get { to } => leikari.answer(move to, n),
+            .Slow { ns, to } => { std.sys.Clock.sleep(std.time.nanos(ns)); leikari.answer(move to, n) },
+        }
+        leikari.Step.Continue
+    })
+}
+
+/// How an `ask` ended, without the linear request it may carry back.
+@derive(Copy, Eq, Show)
+enum Seen { Answer(u64), Undelivered, Full, NoReply, Timeout }
+
+fn seen(move r: Result<u64, leikari.AskError<Req>>) -> Seen {
+    match move r {
+        .Ok(n) => .Answer(n),
+        .Err(.Undelivered { msg }) => { dispose(move msg); .Undelivered },
+        .Err(.Full { msg }) => { dispose(move msg); .Full },
+        .Err(.NoReply) => .NoReply,
+        .Err(.Timeout) => .Timeout,
+    }
+}
+
+fn get(mailbox: std.sync.Channel<Req>, timeout_ns: u64) -> Seen {
+    seen(leikari.ask(mailbox, timeout_ns, { (move to: std.sync.Sink<u64>) -> Req => Req.Get { to: move to } }))
+}
+
+fn slow(mailbox: std.sync.Channel<Req>, timeout_ns: u64, ns: u64) -> Seen {
+    seen(leikari.ask(mailbox, timeout_ns, { (move to: std.sync.Sink<u64>) -> Req => Req.Slow { ns, to: move to } }))
+}
+
+@tag("vm")
+test "an ask that times out leaves the actor able to answer the next one" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let mailbox = std.sync.Channel.new<Req>(4)
+        let (late, waited, next, exit) = scope {
+            let actor = fork { serve(mailbox) }
+            let from = std.sys.Clock.now()
+            let late = slow(mailbox, 1000000, 5000000)
+            let waited = std.sys.Clock.now() - from
+            // The late answer goes to a reply channel nobody reads any more. It must not surface here.
+            let _ = post(mailbox, .Bump)
+            let next = get(mailbox, 50000000)
+            std.sync.Channel.close(mailbox)
+            (late, waited, next, std.tasks.Task.join_ok(move actor))
+        }
+        std.sync.Channel.close_drain(move mailbox) { move left => dispose(move left) }
+        assert late == .Timeout
+        assert waited == 1000000
+        assert next == .Answer(1)
+        assert exit == .Closed { restarts: 0 }
+    }
+}
+
+@tag("vm")
+test "the timeout covers the wait for room in a full mailbox" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // Nobody reads this mailbox.
+        let mailbox = std.sync.Channel.new<Req>(1)
+        assert post(mailbox, .Bump)
+        assert !post(mailbox, .Bump)
+        let from = std.sys.Clock.now()
+        let got = get(mailbox, 7000000)
+        let waited = std.sys.Clock.now() - from
+        let queued = std.sync.Channel.len(mailbox)
+        std.sync.Channel.close_drain(move mailbox) { move left => dispose(move left) }
+        assert got == .Full
+        assert waited == 7000000
+        assert queued == 1
+    }
+}
+
+@tag("vm")
+test "an ask waits for room and shares one timeout between room and reply" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let mailbox = std.sync.Channel.new<Req>(1)
+        let (roomy, tight, waited) = scope {
+            let first = fork { slow(mailbox, 100000000, 20000000) }
+            std.sys.Clock.sleep(std.time.nanos(1))
+            let actor = fork { serve(mailbox) }
+            std.sys.Clock.sleep(std.time.nanos(1000000))
+            // The actor is busy for about 19 ms more: this one fills the mailbox, the next must wait.
+            let _ = post(mailbox, .Bump)
+            let from = std.sys.Clock.now()
+            let tight = get(mailbox, 10000000)
+            let waited = std.sys.Clock.now() - from
+            let roomy = get(mailbox, 50000000)
+            std.sync.Channel.close(mailbox)
+            assert std.tasks.Task.join_ok(move first) == .Answer(0)
+            assert std.tasks.Task.join_ok(move actor) == .Closed { restarts: 0 }
+            (roomy, tight, waited)
+        }
+        std.sync.Channel.close_drain(move mailbox) { move left => dispose(move left) }
+        assert tight == .Full
+        assert waited == 10000000
+        assert roomy == .Answer(1)
+    }
+}
+
+@tag("vm")
+test "time spent waiting for room is not granted again for the reply" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let mailbox = std.sync.Channel.new<Req>(1)
+        assert post(mailbox, .Bump)
+        let (got, waited) = scope {
+            // Room after 12 ms, but the answer would take another 15.
+            let actor = fork { std.sys.Clock.sleep(std.time.nanos(12000000)); serve(mailbox) }
+            let from = std.sys.Clock.now()
+            let got = slow(mailbox, 20000000, 15000000)
+            let waited = std.sys.Clock.now() - from
+            std.sync.Channel.close(mailbox)
+            let _ = std.tasks.Task.join_ok(move actor)
+            (got, waited)
+        }
+        std.sync.Channel.close_drain(move mailbox) { move left => dispose(move left) }
+        assert got == .Timeout
+        assert waited == 20000000
+    }
+}
+
+test "asking a closed mailbox gives the request back" {
+    let mailbox = std.sync.Channel.new<Req>(1)
+    std.sync.Channel.close(mailbox)
+    let got = get(mailbox, 1000000000)
+    std.sync.Channel.close_drain(move mailbox) { move left => dispose(move left) }
+    assert got == .Undelivered
+}
+
+test "a late answer to a caller that left is dropped quietly" {
+    let reply = std.sync.Channel.new<u64>(1)
+    let to = reply.sink()
+    std.sync.Channel.release(move reply)
+    leikari.answer(move to, 7)
+}
+
+@timeout(ms: 20000)
+test "on real threads: timeout, then room, then an answer" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let mailbox = std.sync.Channel.new<Req>(1)
+        let (late, next, exit) = scope {
+            let actor = fork { serve(mailbox) }
+            let late = slow(mailbox, 5000000, 60000000)
+            assert post(mailbox, .Bump)
+            let next = get(mailbox, 10000000000)
+            std.sync.Channel.close(mailbox)
+            (late, next, std.tasks.Task.join_ok(move actor))
+        }
+        std.sync.Channel.close_drain(move mailbox) { move left => dispose(move left) }
+        assert late == .Timeout
+        assert next == .Answer(1)
+        assert exit == .Closed { restarts: 0 }
+    }
+}
