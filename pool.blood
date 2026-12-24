@@ -15,6 +15,14 @@ struct Slot<S, M> {
     /// whoever turns it on puts the actor in line, so it stands there at most once and one worker
     /// at a time runs it.
     in_line: std.sync.Atomic<bool>,
+    /// The latest order from outside: odd to stop, even to start over. It only goes up, so the latest
+    /// one counts, and the worker sees how many it has missed.
+    order: std.sync.Atomic<u64>,
+    /// One more than the order in force when the actor ended by itself. A newer order reopens it.
+    ended: std.sync.Atomic<u64>,
+    /// Mail of an actor that has ended, for the case that it starts over. Moving it here lets go of
+    /// senders that wait for room.
+    aside: std.sync.Channel<M>,
     core: std.sync.Channel<Core<S>>,
 }
 
@@ -25,11 +33,40 @@ fn Slot.step_out<S, M: ?Discard>(s: Slot<S, M>) { s.in_line.store(false, .SeqCst
 
 fn Slot.has_mail<S, M: ?Discard>(s: Slot<S, M>) -> bool { s.mailbox.len() > 0 || s.waiting.load(.SeqCst) > 0 }
 
+/// Whether the actor has ended or was asked to.
+fn Slot.is_closed<S, M: ?Discard>(s: Slot<S, M>) -> bool {
+    let order = s.order.load(.SeqCst)
+    order % 2 == 1 || s.ended.load(.SeqCst) == order + 1
+}
+
+/// Puts everything the actor has not handled aside, and returns how much of it was still counted as open.
+fn Slot.put_aside<S: std.Portable, M: ?Discard + std.Portable>(s: Slot<S, M>, mut kept: Kept) -> u64 {
+    loop {
+        match move s.mailbox.try_recv() {
+            .Ok(m) => { put(s.aside, move m); kept.mail = kept.mail + 1 },
+            .Err(_) => { break },
+        }
+        continue()
+    }
+    // Timers have a channel of their own already, so not counting them is enough.
+    let fired = s.waiting.swap(0, .SeqCst)
+    kept.fired = kept.fired + fired
+    // An actor that was started again may end before it is through with what the last one left.
+    let counted = kept.mail - kept.uncounted
+    kept.uncounted = kept.mail
+    counted + fired
+}
+
 /// The next message. Timers and the mailbox take turns while both have one.
-fn Slot.take<S: std.Portable, M: ?Discard + std.Portable>(s: Slot<S, M>, mut fired_first: bool) -> Option<M> {
+fn Slot.take<S: std.Portable, M: ?Discard + std.Portable>(s: Slot<S, M>, mut fired_first: bool, mut kept: Kept) -> Option<M> {
     if fired_first && s.waiting.load(.SeqCst) > 0 {
         fired_first = false
         return s.take_fired()
+    }
+    if kept.mail > 0 {
+        kept.mail = kept.mail - 1
+        fired_first = true
+        return match move s.aside.try_recv() { .Ok(m) => .Some(move m), .Err(_) => .None }
     }
     match move s.mailbox.try_recv() {
         .Ok(m) => { fired_first = true; .Some(move m) },
@@ -37,13 +74,24 @@ fn Slot.take<S: std.Portable, M: ?Discard + std.Portable>(s: Slot<S, M>, mut fir
     }
 }
 
-fn Slot.count_fired<S, M: ?Discard>(s: Slot<S, M>) { let _ = s.waiting.fetch_add(1, .SeqCst) }
+fn Slot.count_fired<S, M: ?Discard>(s: Slot<S, M>, n: u64) { let _ = s.waiting.fetch_add(n, .SeqCst) }
 
 fn Slot.take_fired<S: std.Portable, M: ?Discard + std.Portable>(s: Slot<S, M>) -> Option<M> {
     match move s.fired.try_recv() {
         .Ok(m) => { let _ = s.waiting.fetch_sub(1, .SeqCst); .Some(move m) },
         .Err(_) => .None,
     }
+}
+
+/// What was put aside when the actor ended.
+@derive(Copy)
+struct Kept {
+    /// Messages in `aside`.
+    mail: u64,
+    /// How many of them the pool does not count as open. All while the actor has ended, none after.
+    uncounted: u64,
+    /// Fired timers that neither the pool nor `waiting` counts.
+    fired: u64,
 }
 
 struct Core<S> {
@@ -57,6 +105,9 @@ struct Core<S> {
     exit: Option<Exit>,
     /// Whose turn it is when both a timer and the mailbox have a message.
     fired_first: bool,
+    /// The last order followed.
+    seen: u64,
+    kept: Kept,
 }
 
 /// A message on its way to an actor at a later time.
@@ -83,7 +134,8 @@ pub struct Report<M> { pub exit: Exit, pub left: Vec<M>, pub unfired: Vec<M> }
 ///   pool stands still. Never use [[Pool.send]] or [[Pool.ask]] from a handler to reach the same pool:
 ///   use [[Pool.try_send]].
 /// - An actor's state is built when its first message arrives.
-/// - An actor that stops or gives up closes its own mailbox. The others go on.
+/// - An actor that stops or gives up takes no more messages. The others go on. [[Pool.restart]] starts
+///   it again, and [[Pool.stop]] ends one from outside.
 /// - Restarts follow the policy for each actor separately. A backoff does not hold a worker, but
 ///   the restart can be 5 ms late, and later still while all workers are busy.
 ///   The same goes for [[Pool.send_after]].
@@ -99,8 +151,6 @@ pub struct Pool<S, M> {
     priv agenda: std.sync.Channel<Agenda<Letter<M>>>,
     /// Not later than the time the next timer is due, once whoever set it is done.
     priv next_due: std.sync.Atomic<u64>,
-    /// Timers that came due after their actor had ended.
-    priv lost: std.sync.Channel<Letter<M>>,
     priv crashes: std.sync.Mutex<CrashLog>,
     /// Goes up when all actors have to start over, which only a [[Group]] asks for.
     generation: std.sync.Atomic<u64>,
@@ -122,12 +172,15 @@ pub fn Pool.new<S: std.Portable, M: ?Discard + std.Portable>(
     let slots = Vec.new_linear<Slot<S, M>>()
     for _ in 0..actors {
         let core = std.sync.Channel.new<Core<S>>(1)
-        let _ = core.try_send(Core { state: .None, built_in: 0, history: Restarts.new(), not_before: 0, exit: .None, fired_first: true })
+        let _ = core.try_send(Core { state: .None, built_in: 0, history: Restarts.new(), not_before: 0, exit: .None, fired_first: true, seen: 0, kept: Kept { mail: 0, uncounted: 0, fired: 0 } })
         slots.push_linear(Slot {
             mailbox: std.sync.Channel.new<M>(capacity),
             fired: std.sync.Channel.unbounded<M>(),
             waiting: std.sync.Atomic.new(0u64),
             in_line: std.sync.Atomic.new(false),
+            order: std.sync.Atomic.new(0u64),
+            ended: std.sync.Atomic.new(0u64),
+            aside: std.sync.Channel.unbounded<M>(),
             core: move core,
         })
     }
@@ -138,7 +191,6 @@ pub fn Pool.new<S: std.Portable, M: ?Discard + std.Portable>(
         timers: Timers.new<Letter<M>>(),
         agenda: move agenda,
         next_due: std.sync.Atomic.new(std.u64.MAX),
-        lost: std.sync.Channel.unbounded<Letter<M>>(),
         crashes: std.sync.Mutex.new(CrashLog.new()),
         generation: std.sync.Atomic.new(0u64),
         shut: std.sync.Atomic.new(false),
@@ -150,23 +202,24 @@ pub fn Pool.new<S: std.Portable, M: ?Discard + std.Portable>(
 }
 
 /// Sends to actor number `to` without waiting. The message comes back in `Full` if its mailbox is
-/// full, and in `Closed` if the actor has ended or the pool is closing.
+/// full, and in `Closed` if the actor has ended, was stopped, or the pool is closing.
 pub fn Pool.try_send<S: std.Portable, M: ?Discard + std.Portable>(
     p: Pool<S, M>,
     to: u64,
     move msg: M,
 ) -> Result<(), std.sync.SendError<M>> {
-    if !p.accept() { return .Err(.Closed { item: move msg }) }
+    if !p.accept_for(to) { return .Err(.Closed { item: move msg }) }
     p.sent(to, p.slots.view_linear()[to].mailbox.try_send(move msg))
 }
 
-/// [[Pool.try_send]] that waits for room. Not for use inside a handler of the same pool.
+/// [[Pool.try_send]] that waits for room. If the actor ends in the meantime, the message joins its
+/// unread mail. Not for use inside a handler of the same pool.
 pub fn Pool.send<S: std.Portable, M: ?Discard + std.Portable>(
     p: Pool<S, M>,
     to: u64,
     move msg: M,
 ) -> Result<(), std.sync.SendError<M>> {
-    if !p.accept() { return .Err(.Closed { item: move msg }) }
+    if !p.accept_for(to) { return .Err(.Closed { item: move msg }) }
     p.sent(to, p.slots.view_linear()[to].mailbox.send(move msg))
 }
 
@@ -193,7 +246,8 @@ pub fn Pool.ask<S: std.Portable, M: ?Discard + std.Portable, R: std.Portable>(
 ///
 /// - Timers for one actor fire in due order, ties in the order set. A due timer takes turns with the
 ///   mailbox and needs no room in it.
-/// - Timers survive a restart, just as queued messages do.
+/// - Timers survive a restart, just as queued messages do. If the actor has ended, they wait for a
+///   [[Pool.restart]].
 /// - [[Pool.close]] does not wait for timers. What has not fired by then, or came due after its actor
 ///   had ended, is in [[Report]]'s `unfired`.
 /// - There is no cancel. Put a number in the message and ignore the ones that are out of date.
@@ -209,6 +263,56 @@ pub fn Pool.next_crash<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M
     p.crashes.with { mut l => l.take() }
 }
 
+/// Makes actor number `actor` start over with fresh state, whether it is running or has ended. False
+/// if the pool is closing: then nothing happens.
+///
+/// - Returns at once. Whatever is sent to the actor afterwards is accepted and meets fresh state. A
+///   handler that is running finishes first. As always, the state is built when a message is there.
+/// - Unread mail and timers stay. An actor that had ended goes on with what it left.
+/// - It is no crash: it does not count against the restart limit, adds no backoff and is not in the
+///   crash log. An actor that had ended starts with a clean restart history. The `restarts` of its
+///   [[Exit]] count restarts after crashes only.
+pub fn Pool.restart<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64) -> bool {
+    // Counted like a message until a worker has followed it, so that closing the pool waits for it.
+    if !p.accept() { return false }
+    p.give_order(actor, |order: u64| -> u64 { order + 2 - order % 2 })
+    true
+}
+
+/// Ends actor number `actor` after the message in hand, with `Shutdown`. The others go on. False if it
+/// has ended already or was asked to before.
+///
+/// - Returns at once, and from then on nobody can send to the actor.
+/// - Unread mail and timers are in the actor's [[Report]], unless a [[Pool.restart]] comes first.
+/// - A stop cuts a backoff short.
+pub fn Pool.stop<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64) -> bool {
+    if p.slots.view_linear()[actor].is_closed() { return false }
+    p.give_order(actor, |order: u64| -> u64 { order + 1 - order % 2 })
+}
+
+/// Replaces the actor's order and has a worker look at it. False if it was in force already.
+fn Pool.give_order<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64, next: |u64| -> u64 from {}) -> bool {
+    let slots = p.slots.view_linear()
+    if !Slot.raise(slots[actor], next) { return false }
+    // As in `sent`: either this finds the actor out of line, or the worker sees the order.
+    std.sync.fence(.SeqCst)
+    p.wake(actor)
+    p.rouse(actor)
+    true
+}
+
+fn Slot.raise<S, M: ?Discard>(s: Slot<S, M>, next: |u64| -> u64 from {}) -> bool {
+    let known = s.order.load(.SeqCst)
+    loop {
+        let wanted = next(known)
+        if wanted == known { return false }
+        let (found, done) = s.order.compare_exchange(known, wanted, .SeqCst, .SeqCst)
+        if done { return true }
+        known = found
+        continue()
+    }
+}
+
 /// Takes no more messages. The workers handle what is queued and then return.
 pub fn Pool.close<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) {
     p.closing.store(true, .SeqCst)
@@ -217,28 +321,30 @@ pub fn Pool.close<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) {
 
 /// Ends the pool once its workers have returned, and reports on every actor by number.
 pub fn Pool.finish<S: std.Portable, M: ?Discard + std.Portable>(move p: Pool<S, M>) -> Vec<Report<M>> {
-    let Pool { slots, line, sleepers, closing, timers, agenda, lost, crashes, shut, .. } = move p
+    let Pool { slots, line, sleepers, closing, timers, agenda, crashes, shut, .. } = move p
     let closed = std.sync.Atomic.into_inner(move closing)
     let was_shut = std.sync.Atomic.into_inner(move shut)
     std.sync.Channel.release(move line)
     let _ = std.sync.Mutex.into_inner(move sleepers)
     let _ = std.sync.Mutex.into_inner(move crashes)
-    // Those that lost their actor were due before those that never fired.
-    let letters = std.sync.Channel.into_vec(move lost)
+    let letters = Vec.new_linear<Letter<M>>()
     for a in move std.sync.Channel.into_vec(move agenda) { a.finish(timers) }
     for letter in move timers.into_vec() { letters.push_linear(move letter) }
     let out = Vec.new_linear<Report<M>>()
     for slot in move slots {
-        let Slot { mailbox, fired, core, .. } = move slot
+        let Slot { mailbox, fired, core, aside, order, .. } = move slot
         let late = std.sync.Channel.into_vec(move fired)
-        let left = std.sync.Channel.into_vec(move mailbox)
+        let left = std.sync.Channel.into_vec(move aside)
+        for m in move std.sync.Channel.into_vec(move mailbox) { left.push_linear(move m) }
+        let stopped = std.sync.Atomic.into_inner(move order) % 2 == 1
         let ended = Exit.Cancelled { restarts: 0 }
         for c in move std.sync.Channel.into_vec(move core) {
             let Core { history, exit, .. } = move c
             let restarts = history.total()
             ended = match move exit {
                 .Some(e) => e,
-                .None => if closed && left.len_linear() + late.len_linear() == 0 { Exit.Closed { restarts } }
+                .None => if stopped { Exit.Shutdown { restarts } }
+                    else if closed && left.len_linear() + late.len_linear() == 0 { Exit.Closed { restarts } }
                     else if was_shut { Exit.Shutdown { restarts } }
                     else { Exit.Cancelled { restarts } },
             }
@@ -307,23 +413,50 @@ fn Pool.turn<S: std.Portable, M: ?Discard + std.Portable>(
     let slots = p.slots.view_linear()
     // Being in line makes this worker the only one here, so the core is always in its place.
     let core = match move slots[actor].core.try_recv() { .Ok(c) => c, .Err(_) => { return } }
-    let Core { state, built_in, history, not_before, exit, fired_first } = move core
+    let Core { state, built_in, history, not_before, exit, fired_first, seen, kept } = move core
     let handled: u64 = 0
+    // Restarts followed, which are counted off along with the messages.
+    let followed: u64 = 0
     let leaving = false
     let after = loop {
+        let order = slots[actor].order.load(.SeqCst)
+        if order != seen {
+            let restarts = order / 2 - seen / 2
+            if restarts > 0 {
+                followed = followed + restarts
+                state = .None
+                if exit is .Some(_) {
+                    exit = .None
+                    history = Restarts.new()
+                    not_before = 0
+                    p.count_again(actor, kept.uncounted, kept.fired)
+                    kept.uncounted = 0
+                    kept.fired = 0
+                }
+            }
+            if order % 2 == 1 && exit is .None { exit = .Some(.Shutdown { restarts: history.total() }) }
+            seen = order
+        }
         if exit is .Some(_) { break After.Gone }
         if not_before > 0 {
             if not_before > std.sync.wait_clock_ns() { break After.Sleep { until: not_before } }
             not_before = 0
         }
         if handled == p.budget || leaving { break After.Again }
-        let msg = match move slots[actor].take(mut fired_first) { .Some(m) => move m, .None => { break After.Idle } }
+        let msg = match move slots[actor].take(mut fired_first, mut kept) { .Some(m) => move m, .None => { break After.Idle } }
         handled = handled + 1
         // A sibling of the pool may have crashed. What it sent since must meet rebuilt state. The
         // generation is read after the look, which raises it if need be.
         leaving = pulse(true) is .Leave
         let generation = p.generation.load(.SeqCst)
         if built_in != generation { state = .None; built_in = generation }
+        // Likewise for a restart of this actor. A stop has to wait: this message was taken already.
+        let latest = slots[actor].order.load(.SeqCst)
+        if latest / 2 > seen / 2 {
+            followed = followed + latest / 2 - seen / 2
+            seen = latest - latest % 2
+            state = .None
+        }
         work(.Some(actor))
         let current = match move state { .Some(s) => s, .None => init(actor) }
         state = .None
@@ -348,26 +481,47 @@ fn Pool.turn<S: std.Portable, M: ?Discard + std.Portable>(
         }
         continue()
     }
+    let counted = handled + followed
+    if after is .Gone {
+        state = .None
+        // First refuse new mail, then look: what still slips in is seen by whoever steps out of line.
+        slots[actor].ended.store(seen + 1, .SeqCst)
+        counted = counted + slots[actor].put_aside(mut kept)
+    }
     // Put the core back before anyone can queue the actor again.
-    let _ = slots[actor].core.try_send(Core { state, built_in, history, not_before, exit, fired_first })
+    let _ = slots[actor].core.try_send(Core { state, built_in, history, not_before, exit, fired_first, seen, kept })
     match after {
         .Again => p.queue(actor),
-        .Sleep { until } => p.sleepers.with { mut all => all.push(Sleeper { until, actor }) },
-        .Idle => {
-            Slot.step_out(slots[actor])
-            // A message sent before the line above found the actor in line and did not queue it.
-            std.sync.fence(.SeqCst)
-            if slots[actor].has_mail() { p.wake(actor) }
+        .Sleep { until } => {
+            p.sleepers.with { mut all => all.push(Sleeper { until, actor }) }
+            // An order given before the line above found nobody asleep.
+            if slots[actor].order.load(.SeqCst) != seen { p.rouse(actor) }
         },
-        // `in_line` stays on, so nobody queues it again. What is left was never handled, and is
-        // counted off once: only the turn that ended the actor handled something and is `Gone`.
-        .Gone => if handled > 0 {
-            std.sync.Channel.close(slots[actor].mailbox)
-            std.sync.Channel.close(slots[actor].fired)
-            handled = handled + slots[actor].mailbox.len() + slots[actor].fired.len()
+        .Idle | .Gone => {
+            Slot.step_out(slots[actor])
+            // A message or an order given before the line above found the actor in line and did not
+            // queue it.
+            std.sync.fence(.SeqCst)
+            if slots[actor].has_mail() || slots[actor].order.load(.SeqCst) != seen { p.wake(actor) }
         },
     }
-    if handled > 0 { p.settle(handled) }
+    if counted > 0 { p.settle(counted) }
+}
+
+/// Counts mail in again that was put aside. The restart that calls for it is still counted itself, so
+/// a closing pool cannot end in between.
+fn Pool.count_again<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64, mail: u64, fired: u64) {
+    let slots = p.slots.view_linear()
+    Slot.count_fired(slots[actor], fired)
+    let _ = p.open.fetch_add(mail + fired, .SeqCst)
+}
+
+/// Counts a message to `to` in, unless the pool is closing or the actor has ended.
+fn Pool.accept_for<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, to: u64) -> bool {
+    if !p.accept() { return false }
+    if !p.slots.view_linear()[to].is_closed() { return true }
+    p.settle(1)
+    false
 }
 
 /// Counts a send in, unless the pool is closing.
@@ -452,18 +606,22 @@ fn Pool.fire_timers<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) 
 /// Hands a due message, already counted in, to its actor.
 fn Pool.deliver<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, move letter: Letter<M>) {
     let Letter { to, msg } = move letter
-    match move p.slots.view_linear()[to].fired.try_send(move msg) {
-        .Ok(_) => {
-            Slot.count_fired(p.slots.view_linear()[to])
-            // As in `sent`.
-            std.sync.fence(.SeqCst)
-            p.wake(to)
-        },
-        .Err(.Full { item } | .Closed { item }) => {
-            put(p.lost, Letter { to, msg: move item })
-            p.settle(1)
-        },
+    let slots = p.slots.view_linear()
+    put(slots[to].fired, move msg)
+    Slot.count_fired(slots[to], 1)
+    // As in `sent`.
+    std.sync.fence(.SeqCst)
+    p.wake(to)
+}
+
+/// Gives an actor that is backing off a turn at once, to follow an order.
+fn Pool.rouse<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64) {
+    let asleep = p.sleepers.with { mut all =>
+        let before = all.len()
+        all.retain { s => s.actor != actor }
+        all.len() < before
     }
+    if asleep { p.queue(actor) }
 }
 
 fn Pool.wake_sleepers<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) {
