@@ -120,6 +120,28 @@ test "an ask waits for room and shares one timeout between room and reply" (seed
     }
 }
 
+@tag("vm")
+test "time spent waiting for room is not granted again for the reply" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let mailbox = std.sync.Channel.new<Req>(1)
+        assert post(mailbox, .Bump)
+        let (got, waited) = scope {
+            // Room after 12 ms, but the answer would take another 15.
+            let actor = fork { std.sys.Clock.sleep(std.time.nanos(12000000)); serve(mailbox) }
+            let from = std.sys.Clock.now()
+            let got = slow(mailbox, 20000000, 15000000)
+            let waited = std.sys.Clock.now() - from
+            std.sync.Channel.close(mailbox)
+            let _ = std.tasks.Task.join_ok(move actor)
+            (got, waited)
+        }
+        std.sync.Channel.close_drain(move mailbox) { move left => dispose(move left) }
+        assert got == .Timeout
+        assert waited == 20000000
+    }
+}
+
 test "asking a closed mailbox gives the request back" {
     let mailbox = std.sync.Channel.new<Req>(1)
     std.sync.Channel.close(mailbox)

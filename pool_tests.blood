@@ -1,0 +1,330 @@
+namespace leikari.pool_tests
+
+const MS: u64 = 1000000
+
+// ---- the hand-over between a sender and a worker, step by step ----
+// A model of the protocol in `pool.blood`, not of its code: the real code runs under many schedules
+// further down.
+
+@derive(Copy, Eq)
+enum Mutant { None, NoSecondLook, QueuesAlways }
+
+@derive(Copy, Eq, Hash)
+enum Act { Push(u64), Wake(u64), Take(u64), Empty(u64), StepOut(u64), LookAgain(u64) }
+
+/// Where a worker is: free, running the actor, found its mailbox empty, or out of line again.
+@derive(Copy, Eq, Hash)
+enum Phase { Free, Running, Emptied, Out }
+
+@derive(Eq, Hash)
+struct World {
+    /// Messages each of two senders still has to push, and whether it owes a wake-up.
+    to_push: Vec<u64>,
+    owes: Vec<bool>,
+    mail: u64,
+    in_line: bool,
+    line: u64,
+    workers: Vec<Phase>,
+}
+
+@derive(Copy)
+struct HandOver { mutant: Mutant }
+
+impl verify.Model<World, Act> for HandOver {
+    fn init(_m: Self, mut out: Vec<World>) {
+        out.push(World {
+            to_push: [2, 1], owes: [false, false], mail: 0, in_line: false, line: 0,
+            workers: [Phase.Free, Phase.Free],
+        })
+    }
+    fn actions(_m: Self, _w: World, mut out: Vec<Act>) {
+        for i in 0u64..2 {
+            out.push(.Push(i))
+            out.push(.Wake(i))
+            out.push(.Take(i))
+            out.push(.Empty(i))
+            out.push(.StepOut(i))
+            out.push(.LookAgain(i))
+        }
+    }
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        let next = w.clone()
+        match a {
+            .Push(i) => {
+                if w.owes[i] || w.to_push[i] == 0 { return .None }
+                next.to_push[i] = w.to_push[i] - 1
+                next.mail = w.mail + 1
+                next.owes[i] = true
+            },
+            .Wake(i) => {
+                if !w.owes[i] { return .None }
+                next.owes[i] = false
+                if !w.in_line || m.mutant == .QueuesAlways { next.line = w.line + 1 }
+                next.in_line = true
+            },
+            .Take(i) => {
+                if w.workers[i] != .Free || w.line == 0 { return .None }
+                next.line = w.line - 1
+                next.workers[i] = .Running
+            },
+            .Empty(i) => {
+                if w.workers[i] != .Running { return .None }
+                next.mail = 0
+                next.workers[i] = .Emptied
+            },
+            .StepOut(i) => {
+                if w.workers[i] != .Emptied { return .None }
+                next.in_line = false
+                next.workers[i] = if m.mutant == .NoSecondLook { Phase.Free } else { Phase.Out }
+            },
+            .LookAgain(i) => {
+                if w.workers[i] != .Out { return .None }
+                if w.mail > 0 && !w.in_line {
+                    next.in_line = true
+                    next.line = w.line + 1
+                }
+                next.workers[i] = .Free
+            },
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let running = w.workers.count { x => x == .Running || x == .Emptied }
+        if running > 1 { broken.push(verify.FailureId.invariant("run", .Custom("two workers on one actor"))) }
+        let quiet = !w.owes[0] && !w.owes[1] && w.workers[0] == .Free && w.workers[1] == .Free
+        if quiet && w.mail > 0 && w.line == 0 {
+            broken.push(verify.FailureId.invariant("wake", .Custom("mail nobody will read")))
+        }
+    }
+}
+
+impl verify.Named<Act> for HandOver {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Push(i) => "push $i", .Wake(i) => "wake $i", .Take(i) => "take $i",
+            .Empty(i) => "empty $i", .StepOut(i) => "step out $i", .LookAgain(i) => "look again $i",
+        }
+    }
+}
+
+fn hand_over(mutant: Mutant) -> verify.Proof<Act> {
+    verify.spec<HandOver, World, Act>(HandOver { mutant }).try_explore(.{ name: "hand-over" }).verdict
+}
+
+test "model: no message is left unread and no actor runs twice at once" {
+    hand_over(.None).assert_proved()
+}
+
+test "model: broken hand-overs are caught for the right reason" {
+    verify.assert_all_break([
+        verify.breaks("no second look", hand_over(.NoSecondLook),
+            op: .Some("wake"), kind: .Some(.Custom("mail nobody will read"))),
+        verify.breaks("queues always", hand_over(.QueuesAlways),
+            op: .Some("run"), kind: .Some(.Custom("two workers on one actor"))),
+    ])
+}
+
+// ---- the pool itself ----
+
+@derive(Copy, Eq, Show)
+enum Msg { Add(u64), Boom, Quit }
+
+/// Adds up per actor and reports `actor * 1000 + total` after every message.
+fn work(p: leikari.Pool<u64, Msg>, log: std.sync.Channel<u64>) needs { std.sys.Clock } {
+    p.work({ (_a: u64) -> u64 => 0u64 }, { (a: u64, mut n: u64, move m: Msg) -> leikari.Step =>
+        match m {
+            .Add(k) => { n = n + k; let _ = log.send(a * 1000 + n); leikari.Step.Continue },
+            .Boom => leikari.Step.Crash { reason: "boom" },
+            .Quit => leikari.Step.Stop,
+        }
+    })
+}
+
+@tag("vm")
+test "two workers and two senders: every message arrives, in order per actor" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = leikari.Pool.new<u64, Msg>(3, 2, 2, .{})
+        let log = std.sync.Channel.new<u64>(0)
+        scope {
+            let w1 = fork { work(p, log) }
+            let w2 = fork { work(p, log) }
+            let s1 = fork { for _ in 0u64..12 { for a in 0u64..3 { assert p.send(a, .Add(1)) is .Ok(_) } } }
+            let s2 = fork { for _ in 0u64..12 { for a in 0u64..3 { assert p.send(a, .Add(1)) is .Ok(_) } } }
+            std.tasks.Task.join_ok(move s1)
+            std.tasks.Task.join_ok(move s2)
+            p.close()
+            assert p.send(0, .Add(1)) is .Err(.Closed { .. })
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+        }
+        for r in leikari.Pool.finish(move p) {
+            assert r.exit == .Closed { restarts: 0 }
+            assert r.left.is_empty()
+        }
+        let seen = std.sync.Channel.into_vec(move log)
+        for a in 0u64..3 {
+            let mine = seen.filter { x => x / 1000 == a }
+            assert mine.len() == 24
+            for i in 0..mine.len() { assert mine[i] % 1000 == i + 1 }
+        }
+    }
+}
+
+@tag("vm")
+test "a busy actor gives way after its budget" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = leikari.Pool.new<u64, Msg>(2, 0, 3, .{})
+        let log = std.sync.Channel.new<u64>(0)
+        for _ in 0..7 { assert p.try_send(0, .Add(1)) is .Ok(_) }
+        assert p.try_send(1, .Add(1)) is .Ok(_)
+        p.close()
+        work(p, log)
+        let _ = leikari.Pool.finish(move p)
+        assert std.sync.Channel.into_vec(move log) == [1, 2, 3, 1001, 4, 5, 6, 7]
+    }
+}
+
+@tag("vm")
+test "an actor that ends keeps its unread mail, and the others go on" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = leikari.Pool.new<u64, Msg>(3, 8, 2, .{ max_restarts: 1 })
+        let log = std.sync.Channel.new<u64>(0)
+        for m in [Msg.Add(5), .Quit, .Add(6), .Add(7)] { assert p.try_send(0, m) is .Ok(_) }
+        for m in [Msg.Add(5), .Boom, .Add(1), .Boom, .Add(9)] { assert p.try_send(1, m) is .Ok(_) }
+        for m in [Msg.Add(1), .Boom, .Add(2)] { assert p.try_send(2, m) is .Ok(_) }
+        scope {
+            let w1 = fork { work(p, log) }
+            let w2 = fork { work(p, log) }
+            std.sys.Clock.sleep(std.time.nanos(20 * MS))
+            assert p.try_send(0, .Add(1)) is .Err(.Closed { .. })
+            assert p.try_send(2, .Add(1)) is .Ok(_)
+            p.close()
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+        }
+        std.sync.Channel.release(move log)
+        let r = leikari.Pool.finish(move p)
+        assert r[0].exit == .Stopped { restarts: 0 }
+        assert r[0].left == [Msg.Add(6), .Add(7)]
+        assert r[1].exit == .GaveUp { restarts: 1, reason: "boom" }
+        assert r[1].left == [Msg.Add(9)]
+        assert r[2].exit == .Closed { restarts: 1 }
+        assert r[2].left.is_empty()
+    }
+}
+
+@tag("vm")
+test "an actor that backs off does not hold the only worker" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = leikari.Pool.new<bool, Msg>(2, 8, 1, .{ backoff_ns: 40 * MS })
+        let at = std.sync.Channel.new<(u64, u64)>(0)
+        for m in [Msg.Boom, .Add(1)] { assert p.try_send(0, m) is .Ok(_) }
+        assert p.try_send(1, .Add(1)) is .Ok(_)
+        p.close()
+        p.work({ (_a: u64) -> bool => true }, { (a: u64, mut _s: bool, move m: Msg) -> leikari.Step =>
+            if m is .Boom { leikari.Step.Crash { reason: "boom" } } else {
+                let _ = at.send((a, std.sys.Clock.now() / MS))
+                leikari.Step.Continue
+            }
+        })
+        let _ = leikari.Pool.finish(move p)
+        let seen = std.sync.Channel.into_vec(move at)
+        assert seen.len() == 2
+        assert seen[0] == (1, 0)
+        assert seen[1].0 == 0 && seen[1].1 >= 40 && seen[1].1 <= 46
+    }
+}
+
+/// Passes a countdown around a ring of actors that send to each other.
+fn relay(p: leikari.Pool<u64, u64>, n: u64, done: std.sync.Channel<u64>) needs { std.sys.Clock } {
+    p.work({ (_a: u64) -> u64 => 0u64 }, { (a: u64, mut seen: u64, move left: u64) -> leikari.Step =>
+        seen = seen + 1
+        if left == 0 { let _ = done.send(1) } else { let _ = p.try_send((a + 1) % n, left - 1) }
+        leikari.Step.Continue
+    })
+}
+
+@timeout(ms: 60000)
+test "on real threads: 2000 actors on 4 workers pass 200000 messages" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let n: u64 = 2000
+        let p = leikari.Pool.new<u64, u64>(n, 0, 16, .{})
+        let done = std.sync.Channel.new<u64>(0)
+        let total = scope {
+            let w1 = fork { relay(p, n, done) }
+            let w2 = fork { relay(p, n, done) }
+            let w3 = fork { relay(p, n, done) }
+            let w4 = fork { relay(p, n, done) }
+            for a in 0u64..200 { assert p.try_send(a * 10, 999) is .Ok(_) }
+            let total: u64 = 0
+            for _ in 0..200 { total = total + (done.recv() ?? 0) }
+            p.close()
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+            std.tasks.Task.join_ok(move w3)
+            std.tasks.Task.join_ok(move w4)
+            total
+        }
+        std.sync.Channel.release(move done)
+        assert total == 200
+        for r in leikari.Pool.finish(move p) { assert r.exit == .Closed { restarts: 0 } && r.left.is_empty() }
+    }
+}
+
+/// Each round sends one message just as the worker is putting the actor away. Without a second look
+/// at the mailbox, some round is never answered. The sender spins, because waking up a parked
+/// thread takes longer than the gap it has to hit.
+@timeout(ms: 60000)
+test "on real threads: a message sent while its actor goes idle is not forgotten" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = leikari.Pool.new<bool, Msg>(1, 0, 8, .{})
+        let handled = std.sync.Atomic.new(0u64)
+        let rounds: u64 = 100000
+        let answered = scope {
+            let w = fork {
+                p.work({ (_a: u64) -> bool => true }, { (_a: u64, mut _s: bool, move _m: Msg) -> leikari.Step =>
+                    let _ = handled.fetch_add(1, .SeqCst)
+                    leikari.Step.Continue
+                })
+            }
+            let answered: u64 = 0
+            for round in 0..rounds {
+                assert p.try_send(0, .Add(round)) is .Ok(_)
+                let from = std.sync.wait_clock_ns()
+                while handled.load(.SeqCst) == round && std.sync.wait_clock_ns() - from < 2000000000 {}
+                if handled.load(.SeqCst) == round { break }
+                answered = answered + 1
+                // Vary the gap so that sends land everywhere in the worker's way out.
+                for _ in 0..round % 16 { let _ = std.sync.wait_clock_ns() }
+            }
+            p.close()
+            std.tasks.Task.join_ok(move w)
+            answered
+        }
+        let _ = leikari.Pool.finish(move p)
+        assert answered == rounds
+    }
+}
+
+@timeout(ms: 20000)
+test "on real threads: cancelling the scope ends the workers and keeps the mail" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = leikari.Pool.new<u64, Msg>(1, 8, 1, .{ backoff_ns: 3600000 * MS })
+        let log = std.sync.Channel.new<u64>(0)
+        for m in [Msg.Boom, .Add(1)] { assert p.try_send(0, m) is .Ok(_) }
+        scope {
+            let w = fork { work(p, log) }
+            std.sys.Clock.sleep(std.time.nanos(20 * MS))
+            std.tasks.CancelToken.cancel(std.tasks.scope_token())
+            std.tasks.Task.join_ok(move w)
+        }
+        std.sync.Channel.release(move log)
+        let r = leikari.Pool.finish(move p)
+        assert r[0].exit == .Cancelled { restarts: 1 }
+        assert r[0].left == [Msg.Add(1)]
+    }
+}

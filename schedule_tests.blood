@@ -1,0 +1,93 @@
+namespace leikari.schedule_tests
+
+// How to test actors under many schedules, and how to get a failing one back.
+//
+// `Tasks.Deterministic` with `SimClock` runs every task as a fiber of the VM, on virtual time.
+// `fiber_seed` picks the interleaving: the same seed always gives the same one. A test that takes
+// `(seed: u64)` runs seeds 0 to 7 by default, `just seeds 500` runs more, and a failure names its
+// seed: `blood test -k "part of the name" --seed 42` runs exactly that schedule again.
+
+linear enum Req {
+    Get { to: std.sync.Sink<u64> },
+    Set(u64),
+    Add(u64),
+}
+
+fn dispose(move m: Req) {
+    match move m {
+        .Get { to } => std.sync.Sink.release(move to),
+        .Set(_) | .Add(_) => {},
+    }
+}
+
+fn post(mailbox: std.sync.Channel<Req>, move m: Req) {
+    match move mailbox.send(move m) {
+        .Ok(_) => {},
+        .Err(.Full { item } | .Closed { item }) => dispose(move item),
+    }
+}
+
+/// A counter actor that also writes down every value it stores.
+fn counter(mailbox: std.sync.Channel<Req>, trace: std.sync.Channel<u64>) -> leikari.Exit needs { std.sys.Clock } {
+    leikari.run(mailbox, .{}, { => 0u64 }, { (mut n: u64, move m: Req) -> leikari.Step =>
+        match move m {
+            .Get { to } => leikari.answer(move to, n),
+            .Set(v) => { n = v; let _ = trace.send(n) },
+            .Add(k) => { n = n + k; let _ = trace.send(n) },
+        }
+        leikari.Step.Continue
+    })
+}
+
+/// The bug: another client can write between this one's read and its write.
+fn racy_bump(mailbox: std.sync.Channel<Req>) {
+    match move leikari.ask(mailbox, 1000000000, { (move to: std.sync.Sink<u64>) -> Req => Req.Get { to: move to } }) {
+        .Ok(n) => post(mailbox, .Set(n + 1)),
+        .Err(.Undelivered { msg } | .Full { msg }) => dispose(move msg),
+        .Err(.NoReply | .Timeout) => {},
+    }
+}
+
+/// Everything the counter stored while two clients bumped it once each, under one schedule.
+fn two_clients(seed: u64, racy: bool) -> Vec<u64> needs { std.sys.Clock, std.tasks.Tasks } {
+    std.tasks.fiber_seed(seed)
+    let mailbox = std.sync.Channel.new<Req>(4)
+    let trace = std.sync.Channel.new<u64>(0)
+    scope {
+        let actor = fork { counter(mailbox, trace) }
+        let a = fork { if racy { racy_bump(mailbox) } else { post(mailbox, .Add(1)) } }
+        let b = fork { if racy { racy_bump(mailbox) } else { post(mailbox, .Add(1)) } }
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.sync.Channel.close(mailbox)
+        let _ = std.tasks.Task.join_ok(move actor)
+    }
+    std.sync.Channel.close_drain(move mailbox) { move left => dispose(move left) }
+    std.sync.Channel.into_vec(move trace)
+}
+
+@tag("vm")
+test "some schedules lose an update, others do not, and a seed replays its own" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let lost: Vec<u64> = []
+        let kept: Vec<u64> = []
+        for seed in 0u64..64 {
+            let stored = two_clients(seed, true)
+            if stored == [1, 1] { lost.push(seed) }
+            if stored == [1, 2] { kept.push(seed) }
+        }
+        assert lost.len() + kept.len() == 64
+        assert lost.len() > 0 && kept.len() > 0
+        for _ in 0..3 {
+            assert two_clients(lost[0], true) == [1, 1]
+            assert two_clients(kept[0], true) == [1, 2]
+        }
+    }
+}
+
+@tag("vm")
+test "a single message to the actor loses nothing under any schedule" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert two_clients(seed, false) == [1, 2]
+    }
+}

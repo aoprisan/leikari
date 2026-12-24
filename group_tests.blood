@@ -286,6 +286,40 @@ test "on real threads: both strategies behave the same" {
 }
 
 @tag("vm")
+test "one-for-all: what a restarted child sends at once already meets rebuilt state" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForAll, .{}, 2)
+        let a = std.sync.Channel.new<Msg>(8)
+        let b = std.sync.Channel.new<Msg>(8)
+        let log = std.sync.Channel.new<u64>(0)
+        scope {
+            let ta = fork { count(g, 0, a, log) }
+            let tb = fork {
+                g.run(1, b, { => () }, { (mut _s: (), move m: Msg) -> leikari.Step =>
+                    if m is .Boom { return leikari.Step.Crash { reason: "boom" } }
+                    let _ = a.send(m)
+                    leikari.Step.Continue
+                })
+            }
+            let _ = a.send(.Add(5))
+            // Child 0 now waits, and next looks up at 15 ms. The crash and the message come before.
+            nap(11 * MS)
+            let _ = b.send(.Boom)
+            let _ = b.send(.Add(1))
+            nap(MS)
+            g.shutdown()
+            let _ = std.tasks.Task.join_ok(move ta)
+            let _ = std.tasks.Task.join_ok(move tb)
+        }
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move a)
+        std.sync.Channel.release(move b)
+        assert std.sync.Channel.into_vec(move log) == [5, 1, 999]
+    }
+}
+
+@tag("vm")
 test "crashes add up over the group, and giving up ends it last child first" (seed: u64) {
     std.tasks.fiber_seed(seed)
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
