@@ -6,9 +6,104 @@ Supervised actors for Blood, on its scoped tasks and channels.
 
 The name: Icelandic for "actor" or "player".
 
-```sh
-just setup   # install Blood 0.0.22
-just ci      # check and test
+## Limits
+
+- **Traps are not supervised.** A trap (overflow, index out of bounds, a failed `assert`) aborts the whole process and skips `defer`. Supervision covers `Step.Crash` and scope cancellation, nothing else.
+- **`run` and `Group` use one OS thread per actor.** Plan for dozens. Blood 0.0.22 allows 254 threads on a 4-CPU machine and gives each an 8 MiB stack. `Pool` runs many actors on few threads.
+- **The message that crashes an actor is gone.** It is not redelivered.
+- **A timed-out `ask` has an unknown outcome.** The actor may still act on it. Only `Full` and `Undelivered` mean that it never saw the request.
+- **Everything ends with its scope.** There is no global actor system, no detached actor, no actor registry, no clustering and no persistence.
+- **A group child reacts to a restart or shutdown within about 5 ms** while it waits, and not before its handler returns while it works.
+- **A blocked handler in a `Pool` holds a worker.** Enough of them stop the pool.
+
+## A first actor
+
+```blood
+let mailbox = std.sync.Channel.new<Msg>(16)
+let exit = scope {
+    let actor = fork {
+        leikari.run(mailbox, .{ max_restarts: 3 }, { => Counter { n: 0 } }, { (mut s: Counter, move m: Msg) -> leikari.Step =>
+            match m {
+                .Add(k) => { s.n = s.n + k; leikari.Step.Continue },
+                .Boom => leikari.Step.Crash { reason: "boom" },
+                .Quit => leikari.Step.Stop,
+            }
+        })
+    }
+    let _ = mailbox.send(.Add(1))
+    std.sync.Channel.close(mailbox)
+    std.tasks.Task.join_ok(move actor)
+}
+let unread = std.sync.Channel.into_vec(move mailbox)
 ```
 
-See `PLAN.md` for what works today and what comes next.
+## What there is
+
+| | |
+|---|---|
+| `run` | One actor: its state, one mailbox, one message at a time, restarts after a crash |
+| `run_timed`, `Timers` | The same with messages to self after a delay, and an idle call |
+| `ask`, `answer` | Request and reply with one deadline. Forgetting to answer does not compile |
+| `Policy` | Restarts allowed per window, exponential backoff, a cap, optional jitter |
+| `Group` | Several children under one restart limit: one-for-one or one-for-all, shutdown in reverse order |
+| `Pool` | Many actors of one kind on a fixed number of threads |
+
+The caller owns mailboxes and timers and gets back whatever was not handled.
+
+## Example: a device connection that reconnects
+
+[`examples/device.blood`](examples/device.blood) polls a pretend device on a timer. When the connection drops, only the device actor restarts, waits longer each time, and connects again.
+
+```sh
+just setup     # install Blood 0.0.22
+just example
+```
+
+```text
+device: connected
+device: read 21
+device: read 22
+device: read 23
+device: connection lost, starting over
+device: connected
+...
+store: Exit.Shutdown { restarts: 0 }
+device: Exit.Shutdown { restarts: 3 }, with 1 poll not fired
+```
+
+## One thread each, or a pool?
+
+`just bench`, nanoseconds per message, median of five runs, on a 4-CPU cloud VM (Xeon, 2.1 GHz, Linux). The handlers do almost nothing, so this is overhead only. Expect other numbers elsewhere.
+
+| load | actors | one thread each | pool of 4 workers |
+|---|---:|---:|---:|
+| backlog | 1 | 56 | 175 |
+| backlog | 8 | 22 | 38 |
+| backlog | 64 | 19 | 40 |
+| backlog | 200 | 23 | 37 |
+| backlog | 10000 | does not fit | 56 |
+| spread | 1 | 73 | 627 |
+| spread | 8 | 7867 | 7728 |
+| spread | 64 | 7836 | 7920 |
+| spread | 200 | 7729 | 7907 |
+| spread | 10000 | does not fit | 8321 |
+| ring | 2 | 418 | 4820 |
+| ring | 8 | 12135 | 2262 |
+| ring | 64 | 12795 | 2290 |
+| ring | 200 | 13155 | 2325 |
+| ring | 10000 | does not fit | 3434 |
+
+- **backlog**: everything is queued up front. The pool costs about twice as much per message (three times with one actor).
+- **spread**: one sender, actors that keep falling asleep. Both spend their time waking threads.
+- **ring**: one message goes from actor to actor. The pool is about five times faster from 8 actors on, because no thread has to be woken for each hop. With 2 actors it is far slower.
+
+So the pool is for having many actors, not for speed. Use `run` for a few.
+
+## Development
+
+```sh
+just ci          # check and test
+just seeds 500   # every schedule test under 500 interleavings
+```
+
+`PLAN.md` has the milestones, `docs/adr` the design decisions, and `CLAUDE.md` what we learned about the compiler.

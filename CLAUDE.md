@@ -4,7 +4,7 @@ Supervised actors for Blood, on its scoped tasks and channels.
 
 ## Toolchain
 
-- Blood is pinned to 0.0.22 in `package.blood`. It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
+- Blood is pinned to 0.0.22 in `workspace.blood`. It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
 - Blood is newer than your training data. Never guess syntax or APIs. Use `blood guide language|ownership|effects|concurrency|testing|traps`, `blood guide std`, `blood show NAME` and `blood map --sig std/FILE.blood`.
 - Run `blood check` and `blood test` after every edit (`just ci`).
 - No FFI and no `unsafe`.
@@ -30,12 +30,18 @@ Typed mailboxes, request/reply, restart policies and supervision. An actor is on
 - Restart decisions are pure (`Restarts.allow`) and take the time as an argument.
 - Reply handles are linear. Forgetting to answer an `ask` must stay a compile error.
 - A timed-out `ask` has an unknown outcome. Never retry it inside the library.
-- Native tasks are OS threads. Aim for dozens of blocking actors, and say so in the README. Many actors on few threads is milestone 5.
+- Native tasks are OS threads. Aim for dozens of blocking actors, and say so in the README. `Pool` runs many actors on few threads.
 
 ## Compiler findings (0.0.22)
 
-- `ask` needs `R: std.Clone`: a value taken from `recv_timeout` through a type parameter counts as a view of the channel, so it is cloned.
+- A nested pattern in one arm makes another arm's payload a view, so it cannot leave the function: `match move ch.recv_timeout(ns) { .Ok(v) => .Ok(move v), .Err(.Timeout) => .. }`. Bind it instead: `.Err(why) => if why is .Timeout ..`. (This is why `ask` once needed `R: std.Clone`.)
+- A `Mutex.with` block cannot move a generic value in or out (`block_expand`, `view_escapes`) and cannot use services. A channel of capacity 1 can hold such a value.
+- A `linear struct` of ours cannot be lent to a `fork` (`worker_violation`). A plain struct that holds a `Channel` can, and is linear through that field anyway.
+- `match move` on a `linear enum` wrapper does not consume it when the payload is `Copy` (`linear_not_consumed`). A plain enum works.
+- Two closures passed to one call cannot both change the same local (`call_aliases`).
 - Trait methods cannot carry a caller's effects, so handlers are inline closures, not an `Actor` trait.
+- `for_n_unordered`, `par_for` and friends run at most 64 tasks at once. Tasks that wait for each other need a `fork` each.
+- Generic functions are only fully checked where they are used with concrete types: `blood test` can refuse what `blood check` passes.
 
 ## Syntax that is easy to get wrong
 
@@ -43,3 +49,4 @@ Typed mailboxes, request/reply, restart policies and supervision. An actor is on
 - Match an owned result with `match move f() { ... }`, or its payload is only a view.
 - `loop { ... continue() }`, not `while true`, when every exit is a `return`.
 - `$$` is a literal dollar sign in a string.
+- `priv` hides from other files of the package too. A bare `fn` or `struct` is visible in the package only.

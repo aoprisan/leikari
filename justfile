@@ -7,10 +7,26 @@ setup:
     curl -fsSLo /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
     sh /tmp/blood-install.sh --version 0.0.22
 
+# Fetch the locked test dependency
+fetch:
+    blood pkg fetch
+
 check:
     blood check
 
 test *args:
     blood test {{args}}
 
-ci: check test
+ci: fetch check test
+
+# Run every schedule test under more interleavings
+seeds count="200":
+    blood test --tag vm --seeds 0:{{count}}
+
+# The supervised device connection from the README
+example:
+    blood run leikari_examples.device.main
+
+# One thread per actor against the pool (about half a minute)
+bench:
+    blood run --release leikari_examples.bench.main

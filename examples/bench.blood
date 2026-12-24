@@ -1,0 +1,150 @@
+/// One thread per actor (`run`) against a fixed set of workers (`Pool`), on three loads:
+///
+/// - **backlog**: all messages are queued before the actors start. The cost of handling one.
+/// - **spread**: the main thread sends to all actors in turn while they run. Handlers only count,
+///   so the actors keep falling asleep and most of the time goes into waking them.
+/// - **ring**: one message goes around, each actor sends it to the next. The cost of waking one.
+///
+/// `just bench` runs it. Each number is the median of five runs, with both kinds taking turns.
+namespace leikari_examples.bench
+
+const RUNS: u64 = 5
+const WORKERS: u64 = 4
+const CAPACITY: u64 = 64
+
+@derive(Copy, Eq)
+enum Load { Backlog, Spread, Ring }
+
+fn name(load: Load) -> str {
+    match load { .Backlog => "backlog", .Spread => "spread", .Ring => "ring" }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// A backlog has to fit, so its mailboxes are unbounded.
+fn room(load: Load) -> u64 { if load == .Backlog { 0 } else { CAPACITY } }
+
+/// Actor `i` on its own thread. Answers how many messages it handled.
+fn one_thread(
+    i: u64,
+    boxes: Vec<std.sync.Channel<u64>>,
+    load: Load,
+    ready: std.sync.Latch,
+    go: std.sync.Latch,
+    done: std.sync.Latch,
+) -> u64 needs { std.sys.Clock } {
+    let all = boxes.view_linear()
+    ready.count_down()
+    go.wait()
+    let count: u64 = 0
+    let _ = leikari.run(all[i], .{}, { => () }, { (mut _s: (), move left: u64) -> leikari.Step =>
+        count = count + 1
+        if load == .Ring {
+            if left == 0 { done.count_down() } else { let _ = all[(i + 1) % boxes.len_linear()].send(left - 1) }
+        }
+        leikari.Step.Continue
+    })
+    count
+}
+
+fn threads(actors: u64, messages: u64, load: Load) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let boxes = Vec.new_linear<std.sync.Channel<u64>>()
+    for _ in 0..actors { boxes.push_linear(std.sync.Channel.new<u64>(room(load))) }
+    let done = std.sync.Latch.new(1)
+    let ready = std.sync.Latch.new(actors)
+    let go = std.sync.Latch.new(1)
+    let total: u64 = 0
+    let took = scope {
+        // Not `for_n_unordered`: it runs at most 64 tasks at once, and these wait for each other.
+        let all = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for i in 0..actors { all.push_linear(fork { one_thread(i, boxes, load, ready, go, done) }) }
+        ready.wait()
+        if load == .Backlog { for i in 0..messages { let _ = boxes.view_linear()[i % actors].send(i) } }
+        let from = std.sys.Clock.now()
+        go.count_down()
+        if load == .Ring {
+            let _ = boxes.view_linear()[0].send(messages - 1)
+            done.wait()
+        } else if load == .Spread {
+            for i in 0..messages { let _ = boxes.view_linear()[i % actors].send(i) }
+        }
+        for i in 0..actors { std.sync.Channel.close(boxes.view_linear()[i]) }
+        for t in move all { total = total + std.tasks.Task.join_ok(move t) }
+        std.sys.Clock.now() - from
+    }
+    for b in move boxes { std.sync.Channel.release(move b) }
+    assert total == messages
+    took
+}
+
+fn pooled(actors: u64, messages: u64, load: Load) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let p = leikari.Pool.new<bool, u64>(actors, room(load), 32, .{})
+    let done = std.sync.Latch.new(1)
+    let ready = std.sync.Latch.new(WORKERS)
+    let go = std.sync.Latch.new(1)
+    let handled = std.sync.Atomic.new(0u64)
+    let took = scope {
+        let all = fork {
+            std.tasks.for_n_unordered(WORKERS, WORKERS, |_w: u64| -> () {
+                ready.count_down()
+                go.wait()
+                let count: u64 = 0
+                p.work({ (_a: u64) -> bool => true }, { (a: u64, mut _s: bool, move left: u64) -> leikari.Step =>
+                    count = count + 1
+                    if load == .Ring {
+                        if left == 0 { done.count_down() } else { let _ = p.try_send((a + 1) % actors, left - 1) }
+                    }
+                    leikari.Step.Continue
+                })
+                let _ = handled.fetch_add(count, .Relaxed)
+            })
+        }
+        ready.wait()
+        if load == .Backlog { for i in 0..messages { let _ = p.send(i % actors, i) } }
+        let from = std.sys.Clock.now()
+        go.count_down()
+        if load == .Ring {
+            let _ = p.send(0, messages - 1)
+            done.wait()
+        } else if load == .Spread {
+            for i in 0..messages { let _ = p.send(i % actors, i) }
+        }
+        p.close()
+        std.tasks.Task.join_ok(move all)
+        std.sys.Clock.now() - from
+    }
+    let _ = leikari.Pool.finish(move p)
+    assert std.sync.Atomic.into_inner(move handled) == messages
+    took
+}
+
+fn median(mut xs: Vec<u64>, messages: u64) -> u64 {
+    xs.sort()
+    xs[xs.len() / 2] / messages
+}
+
+fn row(load: Load, actors: u64, messages: u64, limit: u64) needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let own: Vec<u64> = []
+    let shared: Vec<u64> = []
+    // Two slots for the main thread and the task that holds the actors.
+    let fits = actors + 8 <= limit
+    for _ in 0..RUNS {
+        if fits { own.push(threads(actors, messages, load)) }
+        shared.push(pooled(actors, messages, load))
+    }
+    let a = if fits { "${median(mut own, messages)}" } else { "does not fit" }
+    say("| ${name(load)} | $actors | $a | ${median(mut shared, messages)} |")
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let limit = std.tasks.Tasks.carrier_limit()
+        say("CPUs: ${std.tasks.Tasks.width()}, threads at most: $limit, pool workers: $WORKERS")
+        say("")
+        say("| load | actors | one thread each, ns/message | pool, ns/message |")
+        say("|---|---:|---:|---:|")
+        for actors in [1u64, 8, 64, 200, 10000] { row(.Backlog, actors, 400000, limit) }
+        for actors in [1u64, 8, 64, 200, 10000] { row(.Spread, actors, 60000, limit) }
+        for actors in [2u64, 8, 64, 200, 10000] { row(.Ring, actors, 20000, limit) }
+    }
+}
