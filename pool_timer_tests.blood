@@ -1,0 +1,399 @@
+namespace leikari.pool_timer_tests
+
+const MS: u64 = 1000000
+
+// ---- who notices a new timer, step by step ----
+// A model of the protocol between `send_after` and `fire_timers`, not of their code. Two tasks set
+// one timer each while two workers fire.
+
+@derive(Copy, Eq)
+enum Mutant { None, ClearsAfterCollecting, ForgetsTheRest }
+
+@derive(Copy, Eq, Hash)
+enum Act {
+    /// A task puts its timer into the shared channel, then lowers `next_due`.
+    Put(u64), Expect(u64),
+    /// A worker that sees `next_due` reached takes the agenda out.
+    Grab(u64), Clear(u64), Collect(u64),
+    /// It fires one timer, or finds that what is left is not due yet.
+    Fire(u64), Rest(u64),
+    /// It lowers `next_due` for the rest, then puts the agenda back.
+    Return(u64),
+}
+
+@derive(Copy, Eq, Hash)
+enum Phase { Free, Grabbed, Cleared, Firing, Done }
+
+@derive(Eq, Hash)
+struct World {
+    to_put: Vec<bool>,
+    owes: Vec<bool>,
+    /// Timers in the shared channel, and in the agenda.
+    set: u64,
+    held: u64,
+    /// Whether `next_due` names a time at all.
+    noted: bool,
+    home: bool,
+    workers: Vec<Phase>,
+}
+
+@derive(Copy)
+struct Notice { mutant: Mutant }
+
+impl verify.Model<World, Act> for Notice {
+    fn init(_m: Self, mut out: Vec<World>) {
+        out.push(World {
+            to_put: [true, true], owes: [false, false], set: 0, held: 0, noted: false, home: true,
+            workers: [Phase.Free, Phase.Free],
+        })
+    }
+    fn actions(_m: Self, _w: World, mut out: Vec<Act>) {
+        for i in 0u64..2 {
+            for a in [Act.Put(i), .Expect(i), .Grab(i), .Clear(i), .Collect(i), .Fire(i), .Rest(i), .Return(i)] { out.push(a) }
+        }
+    }
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        let next = w.clone()
+        // The two middle steps, in the order the mutant takes them.
+        let late = m.mutant == .ClearsAfterCollecting
+        match a {
+            .Put(i) => {
+                if !w.to_put[i] { return .None }
+                next.to_put[i] = false
+                next.set = w.set + 1
+                next.owes[i] = true
+            },
+            .Expect(i) => {
+                if !w.owes[i] { return .None }
+                next.owes[i] = false
+                next.noted = true
+            },
+            .Grab(i) => {
+                if w.workers[i] != .Free || !w.noted || !w.home { return .None }
+                next.home = false
+                next.workers[i] = .Grabbed
+            },
+            .Clear(i) => {
+                if w.workers[i] != (if late { Phase.Cleared } else { Phase.Grabbed }) { return .None }
+                next.noted = false
+                next.workers[i] = if late { Phase.Firing } else { Phase.Cleared }
+            },
+            .Collect(i) => {
+                if w.workers[i] != (if late { Phase.Grabbed } else { Phase.Cleared }) { return .None }
+                next.held = w.held + w.set
+                next.set = 0
+                next.workers[i] = if late { Phase.Cleared } else { Phase.Firing }
+            },
+            .Fire(i) => {
+                if w.workers[i] != .Firing || w.held == 0 { return .None }
+                next.held = w.held - 1
+            },
+            .Rest(i) => {
+                if w.workers[i] != .Firing { return .None }
+                if w.held > 0 && m.mutant != .ForgetsTheRest { next.noted = true }
+                next.workers[i] = .Done
+            },
+            .Return(i) => {
+                if w.workers[i] != .Done { return .None }
+                next.home = true
+                next.workers[i] = .Free
+            },
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let quiet = !w.owes[0] && !w.owes[1] && w.workers[0] == .Free && w.workers[1] == .Free
+        if quiet && w.set + w.held > 0 && !w.noted {
+            broken.push(verify.FailureId.invariant("notice", .Custom("a timer nobody will fire")))
+        }
+        if quiet && !w.home { broken.push(verify.FailureId.invariant("notice", .Custom("agenda lost"))) }
+    }
+}
+
+impl verify.Named<Act> for Notice {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Put(i) => "put $i", .Expect(i) => "expect $i", .Grab(i) => "grab $i", .Clear(i) => "clear $i",
+            .Collect(i) => "collect $i", .Fire(i) => "fire $i", .Rest(i) => "rest $i", .Return(i) => "return $i",
+        }
+    }
+}
+
+fn notice(mutant: Mutant) -> verify.Proof<Act> {
+    verify.spec<Notice, World, Act>(Notice { mutant }).try_explore(.{ name: "notice" }).verdict
+}
+
+test "model: no timer is forgotten" { notice(.None).assert_proved() }
+
+test "model: broken notices are caught" {
+    verify.assert_all_break([
+        verify.breaks("clears after collecting", notice(.ClearsAfterCollecting),
+            op: .Some("notice"), kind: .Some(.Custom("a timer nobody will fire"))),
+        verify.breaks("forgets the rest", notice(.ForgetsTheRest),
+            op: .Some("notice"), kind: .Some(.Custom("a timer nobody will fire"))),
+    ])
+}
+
+// ---- the pool itself ----
+
+@derive(Copy, Eq, Show)
+enum Msg { Note(u64), Arm { ms: u64, note: u64 }, Tick { left: u64 }, Boom, Quit }
+
+/// Logs `(actor, time in ms, note)`.
+fn work(p: leikari.Pool<u64, Msg>, log: std.sync.Channel<(u64, u64, u64)>) needs { std.sys.Clock } {
+    p.work({ (_a: u64) -> u64 => 0u64 }, { (a: u64, mut _s: u64, move m: Msg) -> leikari.Step =>
+        let at = std.sys.Clock.now() / MS
+        match m {
+            .Note(n) => { let _ = log.send((a, at, n)); leikari.Step.Continue },
+            .Arm { ms, note } => { p.send_after(a, ms * MS, .Note(note)); leikari.Step.Continue },
+            .Tick { left } => {
+                let _ = log.send((a, at, left))
+                if left > 0 { p.send_after(a, 10 * MS, .Tick { left: left - 1 }) }
+                leikari.Step.Continue
+            },
+            .Boom => leikari.Step.Crash { reason: "boom" },
+            .Quit => leikari.Step.Stop,
+        }
+    })
+}
+
+@tag("vm")
+test "timers fire in due order, soon after their time, on any worker" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = leikari.Pool.new<u64, Msg>(2, 1, 4, .{})
+        let log = std.sync.Channel.new<(u64, u64, u64)>(0)
+        scope {
+            let w1 = fork { work(p, log) }
+            let w2 = fork { work(p, log) }
+            assert p.send(0, .Arm { ms: 30, note: 3 }) is .Ok(_)
+            assert p.send(0, .Arm { ms: 10, note: 1 }) is .Ok(_)
+            assert p.send(0, .Arm { ms: 10, note: 2 }) is .Ok(_)
+            p.send_after(1, 20 * MS, .Tick { left: 2 })
+            p.send_after(1, 500 * MS, .Note(9))
+            p.send_after(1, 400 * MS, .Note(8))
+            std.sys.Clock.sleep(std.time.nanos(70 * MS))
+            p.close()
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+        }
+        let r = leikari.Pool.finish(move p)
+        assert r[0].unfired.is_empty()
+        assert r[1].unfired == [Msg.Note(8), .Note(9)]
+        assert r[1].exit == .Closed { restarts: 0 }
+        let seen = std.sync.Channel.into_vec(move log)
+        let first = seen.filter { x => x.0 == 0 }
+        let second = seen.filter { x => x.0 == 1 }
+        assert first.map({ x => x.2 }) == [1, 2, 3]
+        assert second.map({ x => x.2 }) == [2, 1, 0]
+        let due: Vec<u64> = [10, 10, 30]
+        for i in 0..3 { assert first[i].1 >= due[i] && first[i].1 <= due[i] + 5 }
+        // Each tick is set 10 ms after the one before was handled.
+        let from: u64 = 10
+        for x in second { assert x.1 >= from + 10 && x.1 <= from + 16; from = x.1 }
+    }
+}
+
+@tag("vm")
+test "a due timer needs no room in the mailbox, takes turns with it, and outlives a crash" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // A budget of one, so that whose turn it is has to survive from one turn to the next.
+        let p = leikari.Pool.new<u64, Msg>(1, 4, 1, .{ backoff_ns: 20 * MS })
+        let log = std.sync.Channel.new<(u64, u64, u64)>(0)
+        for n in [1u64, 2, 3] { p.send_after(0, n, .Note(n)) }
+        for m in [Msg.Boom, .Note(11), .Note(12), .Note(13)] { assert p.try_send(0, m) is .Ok(_) }
+        scope {
+            let w = fork { work(p, log) }
+            std.sys.Clock.sleep(std.time.nanos(60 * MS))
+            p.close()
+            std.tasks.Task.join_ok(move w)
+        }
+        let r = leikari.Pool.finish(move p)
+        assert r[0].exit == .Closed { restarts: 1 }
+        let notes = std.sync.Channel.into_vec(move log).map({ x => x.2 })
+        assert notes == [1, 11, 2, 12, 3, 13]
+    }
+}
+
+@tag("vm")
+test "what an ended actor's timers held comes back" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = leikari.Pool.new<u64, Msg>(1, 4, 4, .{})
+        let log = std.sync.Channel.new<(u64, u64, u64)>(0)
+        scope {
+            let w = fork { work(p, log) }
+            assert p.send(0, .Quit) is .Ok(_)
+            // Due after its actor has ended, and not due before the pool closes.
+            p.send_after(0, 20 * MS, .Note(1))
+            p.send_after(0, 90 * MS, .Note(2))
+            std.sys.Clock.sleep(std.time.nanos(50 * MS))
+            p.close()
+            std.tasks.Task.join_ok(move w)
+        }
+        std.sync.Channel.release(move log)
+        let r = leikari.Pool.finish(move p)
+        assert r[0].exit == .Stopped { restarts: 0 }
+        assert r[0].left.is_empty()
+        assert r[0].unfired == [Msg.Note(1), .Note(2)]
+    }
+}
+
+@tag("vm")
+test "an actor that always sets another timer does not keep a closed pool open" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = leikari.Pool.new<u64, Msg>(1, 4, 4, .{})
+        scope {
+            let w = fork {
+                p.work({ (_a: u64) -> u64 => 0u64 }, { (a: u64, mut _s: u64, move m: Msg) -> leikari.Step =>
+                    p.send_after(a, MS, m)
+                    leikari.Step.Continue
+                })
+            }
+            assert p.send(0, .Note(7)) is .Ok(_)
+            std.sys.Clock.sleep(std.time.nanos(30 * MS))
+            p.close()
+            std.tasks.Task.join_ok(move w)
+        }
+        let r = leikari.Pool.finish(move p)
+        assert r[0].exit == .Closed { restarts: 0 }
+        assert r[0].unfired == [Msg.Note(7)]
+    }
+}
+
+@tag("vm")
+test "timers come back soonest first, whatever order they were set in" (seed: u64, mut t: std.Tape) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let timers = leikari.Timers.new<(u64, u64)>()
+        let expected: Vec<(u64, u64)> = []
+        for i in 0..t.pick(60) {
+            // Few different delays, so that ties are common.
+            let d = t.pick(16)
+            timers.after(d, (d, i))
+            expected.push((d, i))
+        }
+        expected.sort()
+        assert leikari.Timers.into_vec(move timers) == expected
+    }
+}
+
+/// A request whose answer comes later, without holding a worker in the meantime.
+enum Req { Ask { to: std.sync.Sink<u64> }, Due { to: std.sync.Sink<u64> } }
+
+@tag("vm")
+test "an actor can hold a reply handle back in a timer" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = leikari.Pool.new<u64, Req>(1, 4, 4, .{})
+        let reply = std.sync.Channel.new<u64>(1)
+        let got = scope {
+            let w = fork {
+                p.work({ (_a: u64) -> u64 => 0u64 }, { (a: u64, mut _s: u64, move m: Req) -> leikari.Step =>
+                    match move m {
+                        .Ask { to } => p.send_after(a, 20 * MS, Req.Due { to: move to }),
+                        .Due { to } => leikari.answer(move to, 42),
+                    }
+                    leikari.Step.Continue
+                })
+            }
+            match move p.send(0, Req.Ask { to: move reply.sink() }) {
+                .Ok(_) => {},
+                .Err(.Full { item } | .Closed { item }) => drop_req(move item),
+            }
+            let got = reply.recv() ?? 0
+            p.close()
+            std.tasks.Task.join_ok(move w)
+            got
+        }
+        std.sync.Channel.release(move reply)
+        for r in move leikari.Pool.finish(move p) {
+            let leikari.Report { left, unfired, .. } = move r
+            assert left.is_empty_linear() && unfired.is_empty_linear()
+            for m in move left { drop_req(move m) }
+            for m in move unfired { drop_req(move m) }
+        }
+        assert got == 42
+        let at = std.sys.Clock.now() / MS
+        assert at >= 20 && at <= 30
+    }
+}
+
+fn drop_req(move r: Req) { match move r { .Ask { to } | .Due { to } => std.sync.Sink.release(move to) } }
+
+/// 1000 actors each tick 20 times. A lost timer or a lost wake-up leaves the count short.
+@timeout(ms: 60000)
+test "on real threads: 1000 actors on 4 workers get all of 20000 timers, none early" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = leikari.Pool.new<u64, u64>(1000, 1, 8, .{})
+        let fired = std.sync.Atomic.new(0u64)
+        let early = std.sync.Atomic.new(0u64)
+        scope {
+            let all = fork {
+                std.tasks.for_n_unordered(4, 4, |_w: u64| -> () {
+                    p.work({ (_a: u64) -> u64 => 0u64 }, { (a: u64, mut n: u64, move due: u64) -> leikari.Step =>
+                        let now = std.sync.wait_clock_ns()
+                        if now < due { let _ = early.fetch_add(1, .SeqCst) }
+                        let _ = fired.fetch_add(1, .SeqCst)
+                        n = n + 1
+                        let delay = (a * 7 + n * 13) % 5 * 100000
+                        if n < 20 { p.send_after(a, delay, now + delay) }
+                        leikari.Step.Continue
+                    })
+                })
+            }
+            for a in 0u64..1000 { p.send_after(a, a * 1000, 0) }
+            let from = std.sync.wait_clock_ns()
+            while fired.load(.SeqCst) < 20000 && std.sync.wait_clock_ns() - from < 20000 * MS {
+                std.sys.Clock.sleep(std.time.nanos(MS))
+            }
+            p.close()
+            std.tasks.Task.join_ok(move all)
+        }
+        assert std.sync.Atomic.into_inner(move fired) == 20000
+        assert std.sync.Atomic.into_inner(move early) == 0
+        for r in leikari.Pool.finish(move p) { assert r.exit == .Closed { restarts: 0 } && r.unfired.is_empty() }
+    }
+}
+
+/// Each round sets two timers a moment apart, so that the second lands while one worker fires the
+/// first or puts the actor away. If either is forgotten, nothing else would ever fire it. Actors 1 and
+/// 2 keep both workers going round, since a parked worker is far too slow to hit the gaps.
+@timeout(ms: 60000)
+test "on real threads: a timer set while another fires is not forgotten" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = leikari.Pool.new<bool, u64>(3, 0, 1, .{})
+        let handled = std.sync.Atomic.new(0u64)
+        let rounds: u64 = 300000
+        let answered = scope {
+            let all = fork {
+                std.tasks.for_n_unordered(2, 2, |_w: u64| -> () {
+                    p.work({ (_a: u64) -> bool => true }, { (a: u64, mut _s: bool, move m: u64) -> leikari.Step =>
+                        if a == 0 { let _ = handled.fetch_add(1, .SeqCst) } else { let _ = p.try_send(a, m) }
+                        leikari.Step.Continue
+                    })
+                })
+            }
+            for a in 1u64..3 { assert p.try_send(a, 0) is .Ok(_) }
+            let answered: u64 = 0
+            for round in 0..rounds {
+                p.send_after(0, 0, round)
+                for _ in 0..round % 32 { let _ = std.sync.wait_clock_ns() }
+                p.send_after(0, 0, round)
+                let want = 2 * round + 2
+                let from = std.sync.wait_clock_ns()
+                while handled.load(.SeqCst) < want && std.sync.wait_clock_ns() - from < 2000000000 {}
+                if handled.load(.SeqCst) < want { break }
+                answered = answered + 1
+            }
+            // A forgotten message would keep a closing pool waiting for good.
+            if answered == rounds { p.close() } else { std.tasks.CancelToken.cancel(std.tasks.scope_token()) }
+            std.tasks.Task.join_ok(move all)
+            answered
+        }
+        let _ = leikari.Pool.finish(move p)
+        assert answered == rounds
+    }
+}

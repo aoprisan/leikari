@@ -1,0 +1,210 @@
+namespace leikari.crash_tests
+
+const MS: u64 = 1000000
+
+test "the log hands out the latest 256 in order, whatever the mix of adding and taking" {
+    verify.property(seed: 12, trials: 60) { mut t =>
+        let log = leikari.CrashLog.new()
+        // The numbers that must still be there, by a plain account.
+        let first: u64 = 0
+        let next: u64 = 0
+        let good = true
+        for _ in 0..t.pick(900) {
+            if t.pick(4) > 0 {
+                log.add([next % 7], next * 10, "crash $next", leikari.Verdict.GaveUp)
+                next = next + 1
+                if next - first > 256 { first = next - 256 }
+            } else {
+                match log.take() {
+                    .Some(c) => {
+                        if first == next || c.seq != first || c.path != [first % 7] || c.at_ns != first * 10 || c.reason != "crash $first" { good = false }
+                        first = first + 1
+                    },
+                    .None => if first != next { good = false },
+                }
+            }
+        }
+        good
+    }
+}
+
+@derive(Copy)
+enum Msg { Crash(u64), Slow(u64) }
+
+fn actor(g: leikari.Group, seat: u64, mailbox: std.sync.Channel<Msg>) -> leikari.Exit needs { std.sys.Clock } {
+    g.run(seat, mailbox, { => () }, { (mut _s: (), move m: Msg) -> leikari.Step =>
+        match m {
+            .Crash(n) => leikari.Step.Crash { reason: "no. $n" },
+            .Slow(n) => { nap(30); leikari.Step.Crash { reason: "slow no. $n" } },
+        }
+    })
+}
+
+fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ms * MS)) }
+
+fn restarted(ms: u64) -> leikari.Verdict { .Restarted { wait_ns: ms * MS } }
+
+/// `(path, time in ms, reason, verdict)` of every crash, and checks that none is missing.
+fn all_of(g: leikari.Group) -> Vec<(Vec<u64>, u64, str, leikari.Verdict)> {
+    let out: Vec<(Vec<u64>, u64, str, leikari.Verdict)> = []
+    loop {
+        match g.next_crash() {
+            .Some(c) => {
+                assert c.seq == out.len()
+                out.push((c.path.clone(), c.at_ns / MS, c.reason.clone(), c.verdict))
+            },
+            .None => { break },
+        }
+        continue()
+    }
+    out
+}
+
+@tag("vm")
+test "a group tells who crashed, when, why and what followed" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForAll, .{ max_restarts: 1, backoff_ns: 2 * MS }, 2)
+        let a = std.sync.Channel.new<Msg>(4)
+        let b = std.sync.Channel.new<Msg>(4)
+        assert g.next_crash() is .None
+        scope {
+            let ta = fork { actor(g, 0, a) }
+            let tb = fork { actor(g, 1, b) }
+            nap(10)
+            let _ = b.send(.Crash(1))
+            nap(10)
+            // Busy when the group gives up at 20 ms, and crashes at 50.
+            let _ = a.send(.Slow(2))
+            nap(1)
+            let _ = b.send(.Crash(3))
+            let _ = std.tasks.Task.join_ok(move ta)
+            let _ = std.tasks.Task.join_ok(move tb)
+        }
+        let seen = all_of(g)
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move a)
+        std.sync.Channel.release(move b)
+        assert seen.len() == 3
+        assert seen[0] == ([1], 10, "no. 1", restarted(2))
+        assert seen[1] == ([1], 21, "no. 3", .GaveUp)
+        assert seen[2] == ([0], 50, "slow no. 2", .Ended)
+    }
+}
+
+@tag("vm")
+test "the outermost group sees crashes from every level, with their path" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForOne, .{}, 3)
+        let low_box = std.sync.Channel.new<Msg>(4)
+        scope {
+            let branch = fork {
+                g.run_group(2, .OneForOne, .{}, 2, { (mid: leikari.Group) -> () =>
+                    let _ = mid.run_group(1, .OneForOne, .{ max_restarts: 1 }, 1, { (low: leikari.Group) -> () =>
+                        let _ = actor(low, 0, low_box)
+                        assert low.next_crash() is .None
+                    })
+                })
+            }
+            let _ = low_box.send(.Crash(1))
+            let _ = low_box.send(.Crash(2))
+            nap(20)
+            let _ = low_box.send(.Crash(3))
+            nap(20)
+            std.sync.Channel.close(low_box)
+            let _ = std.tasks.Task.join_ok(move branch)
+        }
+        let seen = all_of(g)
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move low_box)
+        let brief = seen.map({ s => (s.0.clone(), s.2.clone(), s.3) })
+        assert brief.len() == 4
+        assert brief[0] == ([2, 1, 0], "no. 1", restarted(0))
+        assert brief[1] == ([2, 1, 0], "no. 2", .GaveUp)
+        assert brief[2] == ([2, 1], "no. 2", restarted(0))
+        assert brief[3] == ([2, 1, 0], "no. 3", restarted(0))
+    }
+}
+
+@tag("vm")
+test "an idle child can report crashes while the group runs" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForOne, .{}, 2)
+        let quiet = std.sync.Channel.new<Msg>(1)
+        let timers = leikari.Timers.new<Msg>()
+        let mailbox = std.sync.Channel.new<Msg>(4)
+        let told = std.sync.Channel.new<u64>(0)
+        let live = scope {
+            let reporter = fork {
+                g.run_timed(0, quiet, timers, .Some(10 * MS), { => () },
+                    { (mut _s: (), move _m: Msg) -> leikari.Step => leikari.Step.Continue },
+                    { (mut _s: ()) -> leikari.Step =>
+                        if g.next_crash() is .Some(c) { let _ = told.send(c.path[0]) }
+                        leikari.Step.Continue
+                    })
+            }
+            let worker = fork { actor(g, 1, mailbox) }
+            let _ = mailbox.send(.Crash(1))
+            nap(40)
+            let live = told.len()
+            g.shutdown()
+            let _ = std.tasks.Task.join_ok(move reporter)
+            let _ = std.tasks.Task.join_ok(move worker)
+            live
+        }
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move quiet)
+        std.sync.Channel.release(move mailbox)
+        let _ = leikari.Timers.into_vec(move timers)
+        assert live == 1
+        assert std.sync.Channel.into_vec(move told) == [1]
+    }
+}
+
+@tag("vm")
+test "a pool tells which actor crashed" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = leikari.Pool.new<bool, u64>(9, 4, 4, .{ max_restarts: 1, backoff_ns: 3 * MS })
+        assert p.try_send(8, 1) is .Ok(_)
+        assert p.try_send(8, 2) is .Ok(_)
+        p.close()
+        p.work({ (_a: u64) -> bool => true },
+            { (_a: u64, mut _s: bool, move n: u64) -> leikari.Step => leikari.Step.Crash { reason: "no. $n" } })
+        let first = p.next_crash()
+        let second = p.next_crash()
+        assert p.next_crash() is .None
+        let _ = leikari.Pool.finish(move p)
+        let .Some(a) = first else { assert false; return }
+        let .Some(b) = second else { assert false; return }
+        assert a == leikari.Crash { seq: 0, path: [8], at_ns: 0, reason: "no. 1", verdict: restarted(3) }
+        assert b.seq == 1 && b.path == [8] && b.reason == "no. 2" && b.verdict == .GaveUp && b.at_ns >= 3 * MS
+    }
+}
+
+@timeout(ms: 30000)
+test "on real threads: crashes of 4 workers' actors are all counted once" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = leikari.Pool.new<bool, u64>(100, 4, 1, .{ max_restarts: 9 })
+        for a in 0u64..100 { for _ in 0..2 { assert p.try_send(a, a) is .Ok(_) } }
+        p.close()
+        std.tasks.for_n_unordered(4, 4, |_w: u64| -> () {
+            p.work({ (_a: u64) -> bool => true },
+                { (a: u64, mut _s: bool, move _m: u64) -> leikari.Step => leikari.Step.Crash { reason: "$a" } })
+        })
+        // 200 crashes fit, so all are there, numbered without a gap.
+        let per_actor: Vec<u64> = []
+        for _ in 0..100 { per_actor.push(0) }
+        for want in 0u64..200 {
+            let .Some(c) = p.next_crash() else { assert false; return }
+            assert c.seq == want
+            assert c.reason == "${c.path[0]}"
+            per_actor[c.path[0]] = per_actor[c.path[0]] + 1
+        }
+        assert p.next_crash() is .None
+        let _ = leikari.Pool.finish(move p)
+        for n in per_actor { assert n == 2 }
+    }
+}

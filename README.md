@@ -9,11 +9,12 @@ The name: Icelandic for "actor" or "player".
 ## Limits
 
 - **Traps are not supervised.** A trap (overflow, index out of bounds, a failed `assert`) aborts the whole process and skips `defer`. Supervision covers `Step.Crash` and scope cancellation, nothing else.
-- **`run` and `Group` use one OS thread per actor.** Plan for dozens. Blood 0.0.22 allows 254 threads on a 4-CPU machine and gives each an 8 MiB stack. `Pool` runs many actors on few threads.
+- **`run` and `Group` use one OS thread per actor, and one more per nested group or pool.** Plan for dozens. Blood 0.0.22 allows 254 threads on a 4-CPU machine and gives each an 8 MiB stack. `Pool` runs many actors on few threads.
 - **The message that crashes an actor is gone.** It is not redelivered.
 - **A timed-out `ask` has an unknown outcome.** The actor may still act on it. Only `Full` and `Undelivered` mean that it never saw the request.
 - **Everything ends with its scope.** There is no global actor system, no detached actor, no actor registry, no clustering and no persistence.
 - **A group child reacts to a restart or shutdown within about 5 ms** while it waits, and not before its handler returns while it works.
+- **Timers in a `Pool` can be about 5 ms late**, and later while all workers are busy. They are never early.
 - **A blocked handler in a `Pool` holds a worker.** Enough of them stop the pool.
 
 ## A first actor
@@ -43,10 +44,13 @@ let unread = std.sync.Channel.into_vec(move mailbox)
 |---|---|
 | `run` | One actor: its state, one mailbox, one message at a time, restarts after a crash |
 | `run_timed`, `Timers` | The same with messages to self after a delay, and an idle call |
-| `ask`, `answer` | Request and reply with one deadline. Forgetting to answer does not compile |
+| `ask`, `Pool.ask`, `answer` | Request and reply with one deadline. Forgetting to answer does not compile |
 | `Policy` | Restarts allowed per window, exponential backoff, a cap, optional jitter |
 | `Group` | Several children under one restart limit: one-for-one, one-for-all or rest-for-one, shutdown in reverse order |
-| `Pool` | Many actors of one kind on a fixed number of threads |
+| `Group.run_group` | A whole group as one child of another: a supervision tree |
+| `Group.run_pool` | A whole pool as one child of a group |
+| `Pool` | Many actors of one kind on a fixed number of threads, with timers (`send_after`) |
+| `Group.next_crash`, `Pool.next_crash` | Who crashed, when, why and what followed: the latest 256, for a whole tree of groups |
 
 The caller owns mailboxes and timers and gets back whatever was not handled.
 
@@ -77,25 +81,25 @@ device: Exit.Shutdown { restarts: 3 }, with 1 poll not fired
 
 | load | actors | one thread each | pool of 4 workers |
 |---|---:|---:|---:|
-| backlog | 1 | 56 | 175 |
-| backlog | 8 | 22 | 38 |
-| backlog | 64 | 19 | 40 |
-| backlog | 200 | 23 | 37 |
-| backlog | 10000 | does not fit | 56 |
-| spread | 1 | 73 | 627 |
-| spread | 8 | 7867 | 7728 |
-| spread | 64 | 7836 | 7920 |
-| spread | 200 | 7729 | 7907 |
-| spread | 10000 | does not fit | 8321 |
-| ring | 2 | 418 | 4820 |
-| ring | 8 | 12135 | 2262 |
-| ring | 64 | 12795 | 2290 |
-| ring | 200 | 13155 | 2325 |
-| ring | 10000 | does not fit | 3434 |
+| backlog | 1 | 59 | 137 |
+| backlog | 8 | 21 | 38 |
+| backlog | 64 | 20 | 38 |
+| backlog | 200 | 24 | 39 |
+| backlog | 10000 | does not fit | 65 |
+| spread | 1 | 83 | 632 |
+| spread | 8 | 7432 | 5877 |
+| spread | 64 | 8825 | 6762 |
+| spread | 200 | 7085 | 5462 |
+| spread | 10000 | does not fit | 5442 |
+| ring | 2 | 653 | 4894 |
+| ring | 8 | 15095 | 2396 |
+| ring | 64 | 17143 | 2511 |
+| ring | 200 | 17126 | 2479 |
+| ring | 10000 | does not fit | 3699 |
 
-- **backlog**: everything is queued up front. The pool costs about twice as much per message (three times with one actor).
-- **spread**: one sender, actors that keep falling asleep. Both spend their time waking threads.
-- **ring**: one message goes from actor to actor. The pool is about five times faster from 8 actors on, because no thread has to be woken for each hop. With 2 actors it is far slower.
+- **backlog**: everything is queued up front. The pool costs about twice as much per message (a little more with one actor).
+- **spread**: one sender, actors that keep falling asleep. Both spend their time waking threads. These numbers can differ by a factor of two from run to run.
+- **ring**: one message goes from actor to actor. The pool is about six times faster from 8 actors on, because no thread has to be woken for each hop. With 2 actors it is far slower.
 
 So the pool is for having many actors, not for speed. Use `run` for a few.
 

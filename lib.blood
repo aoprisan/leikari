@@ -68,8 +68,8 @@ pub fn run<S, M: ?Discard + std.Portable>(
         mailbox, init, receive,
         || -> Got<M> { wait_message(mailbox) },
         |mut _s: S| -> Step { Step.Continue },
-        |now: u64| -> Ruling { rule(history.crash(policy, now)) },
-        || -> Pulse { Pulse.Go },
+        |now: u64, _why: str| -> Ruling { rule(history.crash(policy, now)) },
+        |_in_hand: bool| -> Pulse { Pulse.Go },
     )
 }
 
@@ -96,8 +96,8 @@ pub fn run_timed<S, M: ?Discard + std.Portable>(
         mailbox, init, receive,
         || -> Got<M> { wait_timed(mailbox, timers, mut agenda, mut rest, idle_ns, .None) },
         idle,
-        |now: u64| -> Ruling { rule(history.crash(policy, now)) },
-        || -> Pulse { Pulse.Go },
+        |now: u64, _why: str| -> Ruling { rule(history.crash(policy, now)) },
+        |_in_hand: bool| -> Pulse { Pulse.Go },
     )
     agenda.finish(timers)
     exit
@@ -108,20 +108,20 @@ fn rule(granted: Option<u64>) -> Ruling {
 }
 
 /// The one loop every kind of actor runs. `next` waits, `crashed` rules on a restart, and `pulse`
-/// says what the group wants.
+/// says what the group wants; it is told whether there is something in hand to handle first.
 fn serve<S, M: ?Discard + std.Portable>(
     mailbox: std.sync.Channel<M>,
     init: () -> S from {},
     receive: |mut S, move M| -> Step from {},
     next: || -> Got<M> from { next },
     idle: |mut S| -> Step from {},
-    crashed: |u64| -> Ruling from {},
-    pulse: || -> Pulse from {},
+    crashed: |u64, str| -> Ruling from {},
+    pulse: |bool| -> Pulse from {},
 ) -> Exit needs { std.sys.Clock } {
     let restarts: u64 = 0
     let state = init()
     loop {
-        match pulse() {
+        match pulse(false) {
             .Go => {},
             .Rebuild => { state = init(); restarts = restarts + 1 },
             .Leave => { return .Shutdown { restarts } },
@@ -130,10 +130,13 @@ fn serve<S, M: ?Discard + std.Portable>(
             .Message { msg } => {
                 // A sibling may have crashed while this actor waited. What it sent since must meet
                 // rebuilt state, so look again before handling. A shutdown waits for this message.
-                if pulse() is .Rebuild { state = init(); restarts = restarts + 1 }
+                if pulse(true) is .Rebuild { state = init(); restarts = restarts + 1 }
                 receive(mut state, move msg)
             },
-            .Idle => idle(mut state),
+            .Idle => {
+                if pulse(true) is .Rebuild { state = init(); restarts = restarts + 1 }
+                idle(mut state)
+            },
             .Quiet => Step.Continue,
             .Ended => {
                 return if mailbox.is_closed() { Exit.Closed { restarts } } else { Exit.Cancelled { restarts } }
@@ -142,18 +145,11 @@ fn serve<S, M: ?Discard + std.Portable>(
         match step {
             .Continue => {},
             .Stop => { return .Stopped { restarts } },
-            .Crash { reason } => match crashed(std.sys.Clock.now()) {
+            .Crash { reason } => match crashed(std.sys.Clock.now(), reason) {
                 .GiveUp => { return .GaveUp { restarts, reason: reason.clone() } },
                 .Leave => { return .Shutdown { restarts } },
                 .Restart { wait_ns } => {
-                    let left = wait_ns
-                    while left > 0 {
-                        if std.tasks.scope_cancelled() { return .Cancelled { restarts } }
-                        if pulse() is .Leave { return .Shutdown { restarts } }
-                        let nap = std.num.min(left, LOOK_UP_NS)
-                        std.sys.Clock.sleep(std.time.nanos(nap))
-                        left = left - nap
-                    }
+                    if back_off(wait_ns, restarts, pulse) is .Some(exit) { return exit.clone() }
                     state = init()
                     restarts = restarts + 1
                 },
@@ -161,6 +157,19 @@ fn serve<S, M: ?Discard + std.Portable>(
         }
         continue()
     }
+}
+
+/// Sleeps before a restart. `Some` if the actor has to end instead.
+fn back_off(wait_ns: u64, restarts: u64, pulse: |bool| -> Pulse from {}) -> Option<Exit> needs { std.sys.Clock } {
+    let left = wait_ns
+    while left > 0 {
+        if std.tasks.scope_cancelled() { return .Some(.Cancelled { restarts }) }
+        if pulse(false) is .Leave { return .Some(.Shutdown { restarts }) }
+        let nap = std.num.min(left, LOOK_UP_NS)
+        std.sys.Clock.sleep(std.time.nanos(nap))
+        left = left - nap
+    }
+    .None
 }
 
 fn wait_message<M: ?Discard + std.Portable>(mailbox: std.sync.Channel<M>) -> Got<M> {
