@@ -44,7 +44,7 @@ let unread = std.sync.Channel.into_vec(move mailbox)
 |---|---|
 | `run` | One actor: its state, one mailbox, one message at a time, restarts after a crash |
 | `run_timed`, `Timers` | The same with messages to self after a delay, and an idle call |
-| `ask`, `answer` | Request and reply with one deadline. Forgetting to answer does not compile |
+| `ask`, `Pool.ask`, `answer` | Request and reply with one deadline. Forgetting to answer does not compile |
 | `Policy` | Restarts allowed per window, exponential backoff, a cap, optional jitter |
 | `Group` | Several children under one restart limit: one-for-one, one-for-all or rest-for-one, shutdown in reverse order |
 | `Group.run_group` | A whole group as one child of another: a supervision tree |

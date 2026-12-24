@@ -8,7 +8,8 @@ pub enum AskError<M> {
     /// The mailbox stayed full until the timeout. The actor never saw the request, so sending it
     /// again is safe.
     Full { msg: M },
-    /// The actor released the reply handle without answering, for example because it crashed.
+    /// The actor released the reply handle without answering, for example because it crashed. Also
+    /// if the caller's scope was cancelled during the wait: then the outcome is unknown.
     NoReply,
     /// No answer in time. The actor may still handle the request: a timed-out ask has an
     /// unknown outcome, so do not blindly retry anything that is not idempotent.
@@ -28,9 +29,18 @@ pub fn ask<M: ?Discard + std.Portable, R: std.Portable>(
     timeout_ns: u64,
     make: |move std.sync.Sink<R>| -> M from {},
 ) -> Result<R, AskError<M>> {
+    exchange(timeout_ns, make, |move m: M| -> Result<(), std.sync.SendError<M>> { mailbox.try_send(move m) })
+}
+
+/// The whole of an ask. `attempt` tries to send once, without waiting.
+fn exchange<M: ?Discard + std.Portable, R: std.Portable>(
+    timeout_ns: u64,
+    make: |move std.sync.Sink<R>| -> M from {},
+    attempt: |move M| -> Result<(), std.sync.SendError<M>>,
+) -> Result<R, AskError<M>> {
     let started = std.sync.wait_clock_ns()
     let reply = std.sync.Channel.new<R>(1)
-    let sent = send_within(mailbox, make(move reply.sink()), started, timeout_ns)
+    let sent = send_within(make(move reply.sink()), started, timeout_ns, attempt)
     let answer: Result<R, AskError<M>> = match move sent {
         .Ok(_) => match move reply.recv_timeout(left_of(started, timeout_ns)) {
             .Ok(value) => .Ok(move value),
@@ -47,17 +57,17 @@ pub fn ask<M: ?Discard + std.Portable, R: std.Portable>(
 /// Sends with a deadline, which `Channel` does not offer in Blood 0.0.22: it tries, pauses and
 /// tries again. An actor that is woken by a freed slot can be overtaken by a plain `send`.
 priv fn send_within<M: ?Discard + std.Portable>(
-    mailbox: std.sync.Channel<M>,
     move msg: M,
     started: u64,
     timeout_ns: u64,
+    attempt: |move M| -> Result<(), std.sync.SendError<M>>,
 ) -> Result<(), std.sync.SendError<M>> {
     // Nothing is ever sent here. Waiting on it is a pause that also ends when the scope is cancelled.
     let pause = std.sync.Channel.new<bool>(1)
     let held = move msg
     let nap: u64 = 20000
     let sent = loop {
-        match move mailbox.try_send(move held) {
+        match move attempt(move held) {
             .Ok(_) => { break Result<(), std.sync.SendError<M>>.Ok(()) },
             .Err(.Closed { item }) => { break Result<(), std.sync.SendError<M>>.Err(.Closed { item: move item }) },
             .Err(.Full { item }) => { held = move item },

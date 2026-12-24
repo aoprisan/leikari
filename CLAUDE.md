@@ -40,6 +40,7 @@ Typed mailboxes, request/reply, restart policies and supervision. An actor is on
 - A struct may hold a `view` of another of its own type (`up: Option<view Group>`) and still be lent to a `fork`. No `Shared` is needed for a parent link.
 - `std.tasks.scope_cancelled()` is always false on the VM, so deterministic tests cannot see what depends on it. Blocked `recv` and `send` calls do wake there.
 - Calling a method on an `Atomic` field through `v.view_linear()[i].field` can pass `blood check` and then be refused when built (`[lower] unsupported ownership`). A small function that takes the element works.
+- A closure parameter that may hand its own `move` argument back needs a type without a `from` clause: `|move M| -> Result<(), SendError<M>>`. With `from {}` it is refused (`view_escapes`).
 - A `linear struct` of ours cannot be lent to a `fork` (`worker_violation`). A plain struct that holds a `Channel` can, and is linear through that field anyway.
 - `match move` on a `linear enum` wrapper does not consume it when the payload is `Copy` (`linear_not_consumed`). A plain enum works.
 - Two closures passed to one call cannot both change the same local (`call_aliases`).

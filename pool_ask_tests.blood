@@ -1,0 +1,215 @@
+namespace leikari.pool_ask_tests
+
+const MS: u64 = 1000000
+
+linear enum Req {
+    Add(u64),
+    Get { to: std.sync.Sink<u64> },
+    /// Answers after a time, without holding the worker.
+    Later { ms: u64, to: std.sync.Sink<u64> },
+    /// Holds the worker, then answers.
+    Busy { ms: u64, to: std.sync.Sink<u64> },
+    /// Crashes instead of answering.
+    Fail { to: std.sync.Sink<u64> },
+    Quit,
+}
+
+fn dispose(move m: Req) {
+    match move m {
+        .Add(_) | .Quit => {},
+        .Get { to } | .Later { to, .. } | .Busy { to, .. } | .Fail { to } => std.sync.Sink.release(move to),
+    }
+}
+
+fn work(p: leikari.Pool<u64, Req>) needs { std.sys.Clock } {
+    p.work({ (a: u64) -> u64 => a * 100 }, { (a: u64, mut n: u64, move m: Req) -> leikari.Step =>
+        match move m {
+            .Add(k) => { n = n + k },
+            .Get { to } => leikari.answer(move to, n),
+            .Later { ms, to } => p.send_after(a, ms * MS, Req.Get { to: move to }),
+            .Busy { ms, to } => { std.sys.Clock.sleep(std.time.nanos(ms * MS)); leikari.answer(move to, n) },
+            .Fail { to } => { std.sync.Sink.release(move to); return leikari.Step.Crash { reason: "fail" } },
+            .Quit => { return leikari.Step.Stop },
+        }
+        leikari.Step.Continue
+    })
+}
+
+fn post(p: leikari.Pool<u64, Req>, to: u64, move m: Req) -> bool {
+    match move p.try_send(to, move m) {
+        .Ok(_) => true,
+        .Err(.Full { item } | .Closed { item }) => { dispose(move item); false },
+    }
+}
+
+fn finish(move p: leikari.Pool<u64, Req>) -> Vec<leikari.Exit> {
+    let exits: Vec<leikari.Exit> = []
+    for r in move leikari.Pool.finish(move p) {
+        let leikari.Report { exit, left, unfired } = move r
+        for m in move left { dispose(move m) }
+        for m in move unfired { dispose(move m) }
+        exits.push(move exit)
+    }
+    exits
+}
+
+/// How an ask ended, without the linear request it may carry back.
+@derive(Copy, Eq, Show)
+enum Seen { Answer(u64), Undelivered, Full, NoReply, Timeout }
+
+fn seen(move r: Result<u64, leikari.AskError<Req>>) -> Seen {
+    match move r {
+        .Ok(n) => .Answer(n),
+        .Err(.Undelivered { msg }) => { dispose(move msg); .Undelivered },
+        .Err(.Full { msg }) => { dispose(move msg); .Full },
+        .Err(.NoReply) => .NoReply,
+        .Err(.Timeout) => .Timeout,
+    }
+}
+
+fn get(p: leikari.Pool<u64, Req>, to: u64, ms: u64) -> Seen {
+    seen(p.ask(to, ms * MS, { (move r: std.sync.Sink<u64>) -> Req => Req.Get { to: move r } }))
+}
+
+fn later(p: leikari.Pool<u64, Req>, to: u64, ms: u64, after: u64) -> Seen {
+    seen(p.ask(to, ms * MS, { (move r: std.sync.Sink<u64>) -> Req => Req.Later { ms: after, to: move r } }))
+}
+
+fn busy(p: leikari.Pool<u64, Req>, to: u64, ms: u64, hold: u64) -> Seen {
+    seen(p.ask(to, ms * MS, { (move r: std.sync.Sink<u64>) -> Req => Req.Busy { ms: hold, to: move r } }))
+}
+
+fn ask_and_crash(p: leikari.Pool<u64, Req>, to: u64) -> Seen {
+    seen(p.ask(to, 1000 * MS, { (move r: std.sync.Sink<u64>) -> Req => Req.Fail { to: move r } }))
+}
+
+@tag("vm")
+test "each actor answers for itself, and a crash is a missing reply" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = leikari.Pool.new<u64, Req>(3, 4, 4, .{})
+        let (one, two, crash, fresh, quit, closed) = scope {
+            let w = fork { work(p) }
+            assert post(p, 2, .Add(7))
+            let one = get(p, 1, 1000)
+            let two = get(p, 2, 1000)
+            let crash = ask_and_crash(p, 2)
+            let fresh = get(p, 2, 1000)
+            assert post(p, 0, .Quit)
+            std.sys.Clock.sleep(std.time.nanos(20 * MS))
+            let quit = get(p, 0, 1000)
+            p.close()
+            let closed = get(p, 1, 1000)
+            std.tasks.Task.join_ok(move w)
+            (one, two, crash, fresh, quit, closed)
+        }
+        assert finish(move p) == [leikari.Exit.Stopped { restarts: 0 }, .Closed { restarts: 0 }, .Closed { restarts: 1 }]
+        assert one == .Answer(100)
+        assert two == .Answer(207)
+        assert crash == .NoReply
+        assert fresh == .Answer(200)
+        assert quit == .Undelivered
+        assert closed == .Undelivered
+    }
+}
+
+@tag("vm")
+test "one deadline covers room and reply" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = leikari.Pool.new<u64, Req>(1, 1, 4, .{})
+        // Nobody works yet, so the mailbox stays full.
+        assert post(p, 0, .Add(1))
+        let from = std.sys.Clock.now()
+        let full = get(p, 0, 7)
+        assert std.sys.Clock.now() - from == 7 * MS
+        let (late, waited, roomy) = scope {
+            // Room after 12 ms, but the answer would take another 15.
+            let w = fork { std.sys.Clock.sleep(std.time.nanos(12 * MS)); work(p) }
+            let from = std.sys.Clock.now()
+            let late = busy(p, 0, 20, 15)
+            let waited = std.sys.Clock.now() - from
+            // The late answer goes nowhere and must not surface here.
+            assert post(p, 0, .Add(1))
+            let roomy = get(p, 0, 100)
+            p.close()
+            std.tasks.Task.join_ok(move w)
+            (late, waited, roomy)
+        }
+        assert finish(move p) == [leikari.Exit.Closed { restarts: 0 }]
+        assert full == .Full
+        assert late == .Timeout
+        assert waited == 20 * MS
+        assert roomy == .Answer(2)
+    }
+}
+
+@tag("vm")
+test "an answer put off with a timer does not hold the only worker" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = leikari.Pool.new<u64, Req>(2, 4, 4, .{})
+        let (first, quick, at) = scope {
+            let w = fork { work(p) }
+            let first = fork { later(p, 0, 200, 50) }
+            std.sys.Clock.sleep(std.time.nanos(MS))
+            let quick = get(p, 1, 10)
+            let at = std.sys.Clock.now() / MS
+            let first = std.tasks.Task.join_ok(move first)
+            p.close()
+            std.tasks.Task.join_ok(move w)
+            (first, quick, at)
+        }
+        let _ = finish(move p)
+        assert quick == .Answer(100)
+        assert at <= 11
+        assert first == .Answer(0)
+    }
+}
+
+@tag("vm")
+test "a request left behind by an actor that ends times out" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = leikari.Pool.new<u64, Req>(1, 4, 4, .{})
+        assert post(p, 0, .Quit)
+        let got = scope {
+            // The request is in the mailbox, behind `Quit`, before anyone works.
+            let asked = fork { get(p, 0, 30) }
+            std.sys.Clock.sleep(std.time.nanos(MS))
+            let w = fork { work(p) }
+            let got = std.tasks.Task.join_ok(move asked)
+            p.close()
+            std.tasks.Task.join_ok(move w)
+            got
+        }
+        assert finish(move p) == [leikari.Exit.Stopped { restarts: 0 }]
+        assert got == .Timeout
+    }
+}
+
+@timeout(ms: 30000)
+test "on real threads: 4 callers get 8000 right answers from 50 actors" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = leikari.Pool.new<u64, Req>(50, 1, 4, .{})
+        let right = std.sync.Atomic.new(0u64)
+        scope {
+            let w1 = fork { work(p) }
+            let w2 = fork { work(p) }
+            let callers = fork {
+                std.tasks.for_n_unordered(4, 4, |c: u64| -> () {
+                    for i in 0u64..2000 {
+                        let to = (c * 13 + i) % 50
+                        if get(p, to, 10000) == .Answer(to * 100) { let _ = right.fetch_add(1, .SeqCst) }
+                    }
+                })
+            }
+            std.tasks.Task.join_ok(move callers)
+            p.close()
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+        }
+        let _ = finish(move p)
+        assert std.sync.Atomic.into_inner(move right) == 8000
+    }
+}

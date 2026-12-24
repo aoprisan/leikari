@@ -78,7 +78,7 @@ pub struct Report<M> { pub exit: Exit, pub left: Vec<M>, pub unfired: Vec<M> }
 /// - A message costs a trip through a shared queue, so [[run]] is the better choice for a handful
 ///   of busy actors.
 /// - **A handler that blocks holds its worker.** With as many blocked handlers as workers the whole
-///   pool stands still. Never use [[Pool.send]] or [[ask]] from a handler to reach the same pool:
+///   pool stands still. Never use [[Pool.send]] or [[Pool.ask]] from a handler to reach the same pool:
 ///   use [[Pool.try_send]].
 /// - An actor's state is built when its first message arrives.
 /// - An actor that stops or gives up closes its own mailbox. The others go on.
@@ -158,6 +158,23 @@ pub fn Pool.send<S: std.Portable, M: ?Discard + std.Portable>(
 ) -> Result<(), std.sync.SendError<M>> {
     if !p.accept() { return .Err(.Closed { item: move msg }) }
     p.sent(to, p.slots.view_linear()[to].mailbox.send(move msg))
+}
+
+/// [[ask]] for actor number `to`: sends it a request and waits for one reply, with one deadline for
+/// room in its mailbox and for the reply. Not for use inside a handler of the same pool.
+///
+/// `Undelivered` means that the actor has ended or the pool is closing. A request that is queued when
+/// its actor ends stays with the pool until [[Pool.finish]], so its caller waits for the timeout.
+///
+/// The handler may put the reply handle into a [[Pool.send_after]] message and answer later. No worker
+/// is held in the meantime.
+pub fn Pool.ask<S: std.Portable, M: ?Discard + std.Portable, R: std.Portable>(
+    p: Pool<S, M>,
+    to: u64,
+    timeout_ns: u64,
+    make: |move std.sync.Sink<R>| -> M from {},
+) -> Result<R, AskError<M>> {
+    exchange(timeout_ns, make, |move m: M| -> Result<(), std.sync.SendError<M>> { p.try_send(to, move m) })
 }
 
 /// Delivers `msg` to actor number `to` once `delay_ns` have passed: never before, and normally less
