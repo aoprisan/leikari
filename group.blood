@@ -137,6 +137,7 @@ fn Roster.resume(mut r: Roster, seat: u64, renewed: bool) -> Pulse {
 ///   the old state. It does not wait for the backoff of the child that crashed, or for its `init`.
 /// - A child that ends on its own (`Stop`, or a closed mailbox) is not restarted and does not
 ///   affect the others.
+/// - [[Group.next_crash]] tells who crashed, when and why.
 /// - A child can be a whole group: see [[Group.run_group]].
 ///
 /// A waiting child looks for restarts and shutdown every 5 ms.
@@ -145,6 +146,8 @@ pub struct Group {
     priv policy: Policy,
     /// The exit of a child that ends the whole group: `GaveUp`, or `Cancelled`, which wins.
     priv end: std.sync.Mutex<Option<Exit>>,
+    /// Used in the outermost group only.
+    priv crashes: std.sync.Mutex<CrashLog>,
     /// The group this one is nested in, and its number there.
     priv up: Option<view Group>,
     priv seat: u64,
@@ -153,19 +156,31 @@ pub struct Group {
 pub fn Group.new(strategy: Strategy, policy: Policy, children: u64) -> Group {
     Group {
         roster: std.sync.Mutex.new(Roster.new(strategy, children)), policy,
-        end: std.sync.Mutex.new(Option<Exit>.None), up: .None, seat: 0,
+        end: std.sync.Mutex.new(Option<Exit>.None), crashes: std.sync.Mutex.new(CrashLog.new()), up: .None, seat: 0,
     }
 }
 
 /// Ends the group. Call it once all children have ended.
 pub fn Group.release(move g: Group) {
-    let Group { roster, end, .. } = move g
+    let Group { roster, end, crashes, .. } = move g
     let _ = std.sync.Mutex.into_inner(move roster)
     let _ = std.sync.Mutex.into_inner(move end)
+    let _ = std.sync.Mutex.into_inner(move crashes)
 }
 
 /// Asks all children to end, last one first. Returns at once: the scope's end waits for them.
 pub fn Group.shutdown(g: Group) { g.roster.with { mut r => r.stopping = true } }
+
+/// Takes out the oldest crash that nobody has looked at yet, without waiting. The group keeps the
+/// latest 256.
+///
+/// Ask the outermost group: it also has the crashes of all groups nested in it, and a nested group
+/// itself has none. An inner group that gives up shows as two: the actor's, `GaveUp`, and then the
+/// branch's. Siblings that restart along with a crash are not listed.
+///
+/// Look after the scope has ended, or while it runs, for example from the `idle` call of a
+/// [[Group.run_timed]] child.
+pub fn Group.next_crash(g: Group) -> Option<Crash> { g.crashes.with { mut l => l.take() } }
 
 /// Runs child number `child` like [[run]]. Each number is good for one call: a second one traps.
 pub fn Group.run<S, M: ?Discard + std.Portable>(
@@ -180,7 +195,7 @@ pub fn Group.run<S, M: ?Discard + std.Portable>(
         mailbox, init, receive,
         || -> Got<M> { wait_briefly(mailbox) },
         |mut _s: S| -> Step { Step.Continue },
-        |now: u64| -> Ruling { g.crashed(child, now) },
+        |now: u64, why: str| -> Ruling { g.crashed(child, now, why) },
         |in_hand: bool| -> Pulse { g.pulse(child, in_hand) },
     )
     g.leave(child, exit)
@@ -205,7 +220,7 @@ pub fn Group.run_timed<S, M: ?Discard + std.Portable>(
         mailbox, init, receive,
         || -> Got<M> { wait_timed(mailbox, timers, mut agenda, mut rest, idle_ns, .Some(LOOK_UP_NS)) },
         idle,
-        |now: u64| -> Ruling { g.crashed(child, now) },
+        |now: u64, why: str| -> Ruling { g.crashed(child, now, why) },
         |in_hand: bool| -> Pulse { g.pulse(child, in_hand) },
     )
     agenda.finish(timers)
@@ -260,13 +275,14 @@ fn Group.branch(
     loop {
         let inner = Group {
             roster: std.sync.Mutex.new(Roster.new(strategy, children)), policy,
-            end: std.sync.Mutex.new(Option<Exit>.None), up: .Some(g), seat: child,
+            end: std.sync.Mutex.new(Option<Exit>.None), crashes: std.sync.Mutex.new(CrashLog.new()), up: .Some(g), seat: child,
         }
         body(inner)
-        let Group { roster, end, .. } = move inner
+        let Group { roster, end, crashes, .. } = move inner
+        let _ = std.sync.Mutex.into_inner(move crashes)
         let renewed = std.sync.Mutex.into_inner(move roster).renewed
         match move std.sync.Mutex.into_inner(move end) {
-            .Some(.GaveUp { reason, .. }) => match g.crashed(child, std.sys.Clock.now()) {
+            .Some(.GaveUp { reason, .. }) => match g.crashed(child, std.sys.Clock.now(), reason) {
                 .GiveUp => { return .GaveUp { restarts, reason: move reason } },
                 .Leave => { return .Shutdown { restarts } },
                 .Restart { wait_ns } => {
@@ -315,10 +331,29 @@ fn Group.follow(g: Group) {
 
 fn Group.follow_seat(g: Group, mut up: Roster, seat: u64) { g.roster.with { mut r => r.follow(mut up, seat) } }
 
-fn Group.crashed(g: Group, child: u64, now: u64) -> Ruling {
+fn Group.crashed(g: Group, child: u64, now: u64, reason: str) -> Ruling {
     g.follow()
     let policy = g.policy
-    g.roster.with { mut r => r.crash(child, policy, now) }
+    let ruling = g.roster.with { mut r => r.crash(child, policy, now) }
+    let verdict: Verdict = match ruling {
+        .Restart { wait_ns } => Verdict.Restarted { wait_ns },
+        .GiveUp => .GaveUp,
+        .Leave => .Ended,
+    }
+    g.record([child], now, reason, verdict)
+    ruling
+}
+
+/// Hands a crash up to the outermost group. `path` starts at a child of `g`.
+fn Group.record(g: Group, path: Vec<u64>, now: u64, reason: str, verdict: Verdict) {
+    match g.up {
+        .Some(above) => {
+            let longer: Vec<u64> = [g.seat]
+            for seat in path { longer.push(seat) }
+            above.record(longer, now, reason, verdict)
+        },
+        .None => g.crashes.with { mut l => l.add(path, now, reason, verdict) },
+    }
 }
 
 fn Group.pulse(g: Group, child: u64, in_hand: bool) -> Pulse {

@@ -1,0 +1,47 @@
+namespace leikari
+
+/// What followed a crash.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// The actor starts over once `wait_ns` have passed, unless a shutdown or cancellation comes first.
+    Restarted { wait_ns: u64 },
+    /// One crash more than the policy allows.
+    GaveUp,
+    /// The group was shutting down already, so the actor just ended.
+    Ended,
+}
+
+/// One crash in a [[Group]] or [[Pool]], as [[Group.next_crash]] and [[Pool.next_crash]] report it.
+@derive(Eq, Show)
+pub struct Crash {
+    /// Counts all crashes from 0. A gap means that older ones were dropped unread.
+    pub seq: u64,
+    /// The number of the child or pool actor. In a tree of groups there is one number per level,
+    /// starting from the group that was asked.
+    pub path: Vec<u64>,
+    /// When, on `std.sys.Clock`.
+    pub at_ns: u64,
+    pub reason: str,
+    pub verdict: Verdict,
+}
+
+/// How many crashes are kept until somebody looks.
+const CRASHES_KEPT: u64 = 256
+
+/// The latest crashes, oldest first.
+struct CrashLog { kept: Vec<Crash>, next: u64 }
+
+fn CrashLog.new() -> CrashLog { CrashLog { kept: [], next: 0 } }
+
+fn CrashLog.add(mut l: CrashLog, path: Vec<u64>, at_ns: u64, reason: str, verdict: Verdict) {
+    if l.kept.len() == CRASHES_KEPT { l.kept.drop_front(1) }
+    l.kept.push(Crash { seq: l.next, path: path.clone(), at_ns, reason: reason.clone(), verdict })
+    l.next = l.next + 1
+}
+
+fn CrashLog.take(mut l: CrashLog) -> Option<Crash> {
+    if l.kept.is_empty() { return .None }
+    let oldest = l.kept[0].clone()
+    l.kept.drop_front(1)
+    .Some(oldest)
+}

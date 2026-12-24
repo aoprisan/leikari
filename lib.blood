@@ -68,7 +68,7 @@ pub fn run<S, M: ?Discard + std.Portable>(
         mailbox, init, receive,
         || -> Got<M> { wait_message(mailbox) },
         |mut _s: S| -> Step { Step.Continue },
-        |now: u64| -> Ruling { rule(history.crash(policy, now)) },
+        |now: u64, _why: str| -> Ruling { rule(history.crash(policy, now)) },
         |_in_hand: bool| -> Pulse { Pulse.Go },
     )
 }
@@ -96,7 +96,7 @@ pub fn run_timed<S, M: ?Discard + std.Portable>(
         mailbox, init, receive,
         || -> Got<M> { wait_timed(mailbox, timers, mut agenda, mut rest, idle_ns, .None) },
         idle,
-        |now: u64| -> Ruling { rule(history.crash(policy, now)) },
+        |now: u64, _why: str| -> Ruling { rule(history.crash(policy, now)) },
         |_in_hand: bool| -> Pulse { Pulse.Go },
     )
     agenda.finish(timers)
@@ -115,7 +115,7 @@ fn serve<S, M: ?Discard + std.Portable>(
     receive: |mut S, move M| -> Step from {},
     next: || -> Got<M> from { next },
     idle: |mut S| -> Step from {},
-    crashed: |u64| -> Ruling from {},
+    crashed: |u64, str| -> Ruling from {},
     pulse: |bool| -> Pulse from {},
 ) -> Exit needs { std.sys.Clock } {
     let restarts: u64 = 0
@@ -145,7 +145,7 @@ fn serve<S, M: ?Discard + std.Portable>(
         match step {
             .Continue => {},
             .Stop => { return .Stopped { restarts } },
-            .Crash { reason } => match crashed(std.sys.Clock.now()) {
+            .Crash { reason } => match crashed(std.sys.Clock.now(), reason) {
                 .GiveUp => { return .GaveUp { restarts, reason: reason.clone() } },
                 .Leave => { return .Shutdown { restarts } },
                 .Restart { wait_ns } => {

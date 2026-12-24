@@ -99,6 +99,7 @@ pub struct Pool<S, M> {
     priv next_due: std.sync.Atomic<u64>,
     /// Timers that came due after their actor had ended.
     priv lost: std.sync.Channel<Letter<M>>,
+    priv crashes: std.sync.Mutex<CrashLog>,
     /// Messages accepted and not handled yet, plus sends in progress. The line closes when the pool
     /// is closing and this reaches 0.
     priv open: std.sync.Atomic<u64>,
@@ -132,6 +133,7 @@ pub fn Pool.new<S: std.Portable, M: ?Discard + std.Portable>(
         agenda: move agenda,
         next_due: std.sync.Atomic.new(std.u64.MAX),
         lost: std.sync.Channel.unbounded<Letter<M>>(),
+        crashes: std.sync.Mutex.new(CrashLog.new()),
         line: std.sync.Channel.unbounded<u64>(),
         sleepers: std.sync.Mutex.new(Vec.new<Sleeper>()),
         open: std.sync.Atomic.new(0u64),
@@ -192,6 +194,12 @@ pub fn Pool.send_after<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M
     p.expect(p.timers.set_for(delay_ns, Letter { to, msg: move msg }))
 }
 
+/// Takes out the oldest crash that nobody has looked at yet, without waiting. The pool keeps the latest
+/// 256, of all actors together. Look before [[Pool.finish]].
+pub fn Pool.next_crash<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) -> Option<Crash> {
+    p.crashes.with { mut l => l.take() }
+}
+
 /// Takes no more messages. The workers handle what is queued and then return.
 pub fn Pool.close<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) {
     p.closing.store(true, .SeqCst)
@@ -200,10 +208,11 @@ pub fn Pool.close<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) {
 
 /// Ends the pool once its workers have returned, and reports on every actor by number.
 pub fn Pool.finish<S: std.Portable, M: ?Discard + std.Portable>(move p: Pool<S, M>) -> Vec<Report<M>> {
-    let Pool { slots, line, sleepers, closing, timers, agenda, lost, .. } = move p
+    let Pool { slots, line, sleepers, closing, timers, agenda, lost, crashes, .. } = move p
     let closed = std.sync.Atomic.into_inner(move closing)
     std.sync.Channel.release(move line)
     let _ = std.sync.Mutex.into_inner(move sleepers)
+    let _ = std.sync.Mutex.into_inner(move crashes)
     // Those that lost their actor were due before those that never fired.
     let letters = std.sync.Channel.into_vec(move lost)
     for a in move std.sync.Channel.into_vec(move agenda) { a.finish(timers) }
@@ -277,12 +286,18 @@ fn Pool.turn<S: std.Portable, M: ?Discard + std.Portable>(
         match receive(actor, mut current, move msg) {
             .Continue => { state = .Some(current) },
             .Stop => { exit = .Some(.Stopped { restarts: history.total() }) },
-            .Crash { reason } => match history.crash(p.policy, std.sys.Clock.now()) {
-                .Some(wait_ns) => if wait_ns > 0 {
-                    let now = std.sync.wait_clock_ns()
-                    not_before = if now > std.u64.MAX - wait_ns { std.u64.MAX } else { now + wait_ns }
-                },
-                .None => { exit = .Some(.GaveUp { restarts: history.total(), reason: reason.clone() }) },
+            .Crash { reason } => {
+                let at = std.sys.Clock.now()
+                let granted = history.crash(p.policy, at)
+                let verdict: Verdict = match granted { .Some(wait_ns) => Verdict.Restarted { wait_ns }, .None => .GaveUp }
+                p.crashes.with { mut l => l.add([actor], at, reason, verdict) }
+                match granted {
+                    .Some(wait_ns) => if wait_ns > 0 {
+                        let now = std.sync.wait_clock_ns()
+                        not_before = if now > std.u64.MAX - wait_ns { std.u64.MAX } else { now + wait_ns }
+                    },
+                    .None => { exit = .Some(.GaveUp { restarts: history.total(), reason: reason.clone() }) },
+                }
             },
         }
         continue()

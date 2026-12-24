@@ -49,6 +49,7 @@ let unread = std.sync.Channel.into_vec(move mailbox)
 | `Group` | Several children under one restart limit: one-for-one, one-for-all or rest-for-one, shutdown in reverse order |
 | `Group.run_group` | A whole group as one child of another: a supervision tree |
 | `Pool` | Many actors of one kind on a fixed number of threads, with timers (`send_after`) |
+| `Group.next_crash`, `Pool.next_crash` | Who crashed, when, why and what followed: the latest 256, for a whole tree of groups |
 
 The caller owns mailboxes and timers and gets back whatever was not handled.
 
