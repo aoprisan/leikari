@@ -1,0 +1,126 @@
+/// leikari: supervised actors on Blood's scoped tasks and channels.
+///
+/// An actor is one `run` call inside a `fork`: it owns its state, reads one mailbox and handles
+/// one message at a time. The caller owns the mailbox, so undelivered messages are never lost
+/// silently: drain them with `Channel.into_vec` or `Channel.close_drain`.
+namespace leikari
+
+/// What a handler wants to happen after one message.
+@derive(Eq, Show)
+pub enum Step {
+    Continue,
+    Stop,
+    /// A typed failure. State is discarded and rebuilt if the policy allows a restart.
+    /// Traps are not covered: they abort the process.
+    Crash { reason: str },
+}
+
+/// How many restarts to allow inside a sliding window, and how long to wait before each.
+@derive(Copy, Eq, Show)
+pub struct Policy {
+    pub max_restarts: u64 = 3,
+    pub window_ns: u64 = 5000000000,
+    pub backoff_ns: u64 = 0,
+}
+
+/// Why an actor ended.
+@derive(Eq, Show)
+pub enum Exit {
+    /// The handler returned `Stop`.
+    Stopped { restarts: u64 },
+    /// The mailbox was closed and emptied, or the surrounding scope was cancelled.
+    Closed { restarts: u64 },
+    /// One crash more than the policy allows.
+    GaveUp { restarts: u64, reason: str },
+}
+
+/// The restart history the policy is judged on. Pure, so it can be tested and model-checked.
+pub struct Restarts {
+    priv times: Vec<u64>,
+    priv total: u64,
+}
+
+pub fn Restarts.new() -> Restarts { Restarts { times: [], total: 0 } }
+
+pub fn Restarts.total(r: Restarts) -> u64 { r.total }
+
+/// Records a crash at `now` and says whether the actor may restart. A clock that steps back
+/// counts as no time passing, which can only make the answer stricter.
+pub fn Restarts.allow(mut r: Restarts, p: Policy, now: u64) -> bool {
+    r.times.retain { t => now <= t || now - t < p.window_ns }
+    if r.times.len() >= p.max_restarts { return false }
+    r.times.push(now)
+    r.total = r.total + 1
+    true
+}
+
+/// Runs one actor until it stops, its mailbox closes, or it crashes more often than `policy`
+/// allows. `init` builds fresh state at the start and after every restart. The message that
+/// caused a crash is not redelivered.
+pub fn run<S, M: ?Discard + std.Portable>(
+    mailbox: std.sync.Channel<M>,
+    policy: Policy,
+    init: () -> S from {},
+    receive: |mut S, move M| -> Step from {},
+) -> Exit needs { std.sys.Clock } {
+    let history = Restarts.new()
+    let state = init()
+    loop {
+        let msg = try { mailbox.recv()? } catch {
+            std.sync.ChannelClosed {} => { return .Closed { restarts: history.total() } },
+        }
+        match receive(mut state, move msg) {
+            .Continue => {},
+            .Stop => { return .Stopped { restarts: history.total() } },
+            .Crash { reason } => {
+                if !history.allow(policy, std.sys.Clock.now()) {
+                    return .GaveUp { restarts: history.total(), reason: reason.clone() }
+                }
+                if policy.backoff_ns > 0 { std.sys.Clock.sleep(std.time.nanos(policy.backoff_ns)) }
+                state = init()
+            },
+        }
+        continue()
+    }
+}
+
+/// Why an `ask` has no answer.
+pub enum AskError<M> {
+    /// The mailbox was closed. The request comes back so the caller can retry or dispose of it.
+    Undelivered { msg: M },
+    /// The actor released the reply handle without answering, for example because it crashed.
+    NoReply,
+    /// No answer in time. The actor may still handle the request: a timed-out ask has an
+    /// unknown outcome, so do not blindly retry anything that is not idempotent.
+    Timeout,
+}
+
+/// Sends a request and waits for one reply. `make` puts the reply handle into the message. The
+/// handle is linear, so a handler that neither answers nor releases it does not compile.
+///
+/// The timeout covers the wait for the reply, not a wait for room in a full mailbox.
+pub fn ask<M: ?Discard + std.Portable, R: std.Portable + std.Clone>(
+    mailbox: std.sync.Channel<M>,
+    timeout_ns: u64,
+    make: |move std.sync.Sink<R>| -> M from {},
+) -> Result<R, AskError<M>> {
+    let reply = std.sync.Channel.new<R>(1)
+    let request = make(move reply.sink())
+    let answer: Result<R, AskError<M>> = match move mailbox.send(move request) {
+        .Ok(_) => match move reply.recv_timeout(timeout_ns) {
+            .Ok(value) => .Ok(value.clone()), // 0.0.22 treats the received value as a view of `reply`
+            .Err(.Timeout) => .Err(.Timeout),
+            .Err(.Closed) => .Err(.NoReply),
+        },
+        .Err(.Full { item }) => .Err(.Undelivered { msg: move item }),
+        .Err(.Closed { item }) => .Err(.Undelivered { msg: move item }),
+    }
+    std.sync.Channel.release(move reply)
+    answer
+}
+
+/// Answers an `ask` and gives the handle back. A caller that already timed out is ignored.
+pub fn answer<R: std.Portable + std.Clone>(move to: std.sync.Sink<R>, move value: R) {
+    let _ = to.send(move value)
+    std.sync.Sink.release(move to)
+}

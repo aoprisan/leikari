@@ -1,0 +1,135 @@
+namespace leikari.tests
+
+priv enum Msg { Add(u64), Boom, Quit }
+
+priv struct Counter { n: u64 }
+
+priv fn drive(msgs: [Msg], policy: leikari.Policy) -> (leikari.Exit, u64, u64) needs { std.sys.Clock } {
+    let mailbox = std.sync.Channel.new<Msg>(0)
+    for m in msgs { let _ = mailbox.send(m.clone()) }
+    std.sync.Channel.close(mailbox)
+    let seen: u64 = 0
+    let exit = leikari.run(mailbox, policy, { => Counter { n: 0 } }, { (mut s: Counter, move m: Msg) -> leikari.Step =>
+        match m {
+            .Add(k) => { s.n = s.n + k; seen = s.n; leikari.Step.Continue },
+            .Boom => leikari.Step.Crash { reason: "boom" },
+            .Quit => leikari.Step.Stop,
+        }
+    })
+    let left = std.sync.Channel.into_vec(move mailbox)
+    (exit, seen, left.len())
+}
+
+test "messages arrive in order and closing the mailbox ends the actor" {
+    provide { std.sys.Clock.Test } {
+        let (exit, seen, left) = drive([.Add(1), .Add(2), .Add(3)], .{})
+        assert exit == .Closed { restarts: 0 }
+        assert seen == 6 && left == 0
+    }
+}
+
+test "stop leaves later messages in the mailbox for the owner" {
+    provide { std.sys.Clock.Test } {
+        let (exit, seen, left) = drive([.Add(1), .Quit, .Add(5), .Add(6)], .{})
+        assert exit == .Stopped { restarts: 0 }
+        assert seen == 1 && left == 2
+    }
+}
+
+test "a crash rebuilds state and later messages still arrive" {
+    provide { std.sys.Clock.Test } {
+        let (exit, seen, left) = drive([.Add(10), .Boom, .Add(3)], .{})
+        assert exit == .Closed { restarts: 1 }
+        assert seen == 3 && left == 0
+    }
+}
+
+test "one crash over the limit gives up and names the reason" {
+    provide { std.sys.Clock.Test } {
+        let (exit, _, left) = drive([.Boom, .Boom, .Boom, .Add(1)], .{ max_restarts: 2 })
+        assert exit == .GaveUp { restarts: 2, reason: "boom" }
+        assert left == 1
+    }
+}
+
+test "old crashes leave the window" {
+    let p: leikari.Policy = .{ max_restarts: 1, window_ns: 100 }
+    let r = leikari.Restarts.new()
+    assert r.allow(p, 0)
+    assert !r.allow(p, 99)
+    assert r.allow(p, 100)
+    assert r.total() == 2
+}
+
+test "never more restarts than the limit inside any window" {
+    verify.property(seed: 11, trials: 300) { mut t =>
+        let p: leikari.Policy = .{ max_restarts: t.pick(4), window_ns: 1 + t.pick(20) }
+        let r = leikari.Restarts.new()
+        let now: u64 = 0
+        let granted: Vec<u64> = []
+        let ok = true
+        for _ in 0..30 {
+            now = now + t.pick(8)
+            if r.allow(p, now) { granted.push(now) }
+            let recent: u64 = 0
+            for g in granted { if now - g < p.window_ns { recent = recent + 1 } }
+            if recent > p.max_restarts { ok = false }
+        }
+        ok
+    }
+}
+
+priv linear enum Req { Bump, Get { to: std.sync.Sink<u64> }, Refuse { to: std.sync.Sink<u64> } }
+
+/// Every way a request can end has to give its reply handle back.
+priv fn dispose(move m: Req) {
+    match move m {
+        .Bump => {},
+        .Get { to } | .Refuse { to } => std.sync.Sink.release(move to),
+    }
+}
+
+priv fn post(mailbox: std.sync.Channel<Req>, move m: Req) {
+    match move mailbox.send(move m) {
+        .Ok(_) => {},
+        .Err(.Full { item } | .Closed { item }) => dispose(move item),
+    }
+}
+
+priv fn serve(mailbox: std.sync.Channel<Req>) -> leikari.Exit needs { std.sys.Clock } {
+    leikari.run(mailbox, .{}, { => Counter { n: 0 } }, { (mut s: Counter, move m: Req) -> leikari.Step =>
+        match move m {
+            .Bump => { s.n = s.n + 1; leikari.Step.Continue },
+            .Get { to } => { leikari.answer(move to, s.n); leikari.Step.Continue },
+            .Refuse { to } => { std.sync.Sink.release(move to); leikari.Step.Crash { reason: "refused" } },
+        }
+    })
+}
+
+@timeout(ms: 20000)
+test "ask gets a reply from a forked actor, and a dropped handle is NoReply" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let mailbox = std.sync.Channel.new<Req>(4)
+        let (first, second, exit) = scope {
+            let actor = fork { serve(mailbox) }
+            post(mailbox, .Bump)
+            post(mailbox, .Bump)
+            let first: u64 = match move leikari.ask(mailbox, 5000000000, { (move to: std.sync.Sink<u64>) -> Req => Req.Get { to: move to } }) {
+                .Ok(n) => n,
+                .Err(.Undelivered { msg }) => { dispose(move msg); 999 },
+                .Err(.NoReply | .Timeout) => 998,
+            }
+            let second = match move leikari.ask(mailbox, 5000000000, { (move to: std.sync.Sink<u64>) -> Req => Req.Refuse { to: move to } }) {
+                .Err(.NoReply) => true,
+                .Err(.Undelivered { msg }) => { dispose(move msg); false },
+                .Ok(_) | .Err(.Timeout) => false,
+            }
+            std.sync.Channel.close(mailbox)
+            (first, second, std.tasks.Task.join_ok(move actor))
+        }
+        std.sync.Channel.close_drain(move mailbox) { move left => dispose(move left) }
+        assert first == 2
+        assert second
+        assert exit == .Closed { restarts: 1 }
+    }
+}

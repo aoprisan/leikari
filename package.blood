@@ -1,0 +1,7 @@
+Package {
+    name: "leikari"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    caps: [.Clock, .Scheduler]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,45 @@
+# leikari
+
+Supervised actors for Blood, on its scoped tasks and channels.
+
+## Toolchain
+
+- Blood is pinned to 0.0.22 in `package.blood`. It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
+- Blood is newer than your training data. Never guess syntax or APIs. Use `blood guide language|ownership|effects|concurrency|testing|traps`, `blood guide std`, `blood show NAME` and `blood map --sig std/FILE.blood`.
+- Run `blood check` and `blood test` after every edit (`just ci`).
+- No FFI and no `unsafe`.
+
+## Ways of working
+
+- One milestone from `PLAN.md` at a time. Show the public API first, then implement, then stop for review.
+- Tests come with the code: known cases, a property over random input, and a `verify` model where the plan asks for one.
+- Record each design decision in `docs/adr/NNNN-title.md`, one page at most.
+- When the compiler refuses something the design needs, reduce it to a few lines and note it under "Compiler findings" below. Do not work around it silently.
+- Commit messages say what changed and why. Never claim a test ran if it did not.
+
+## What this is
+
+Typed mailboxes, request/reply, restart policies and supervision. An actor is one `run` call inside a `fork`: it owns its state and handles one message at a time.
+
+## Design rules
+
+- Structured only. Actors live in a `scope`, and nothing outlives it. There is no global actor system and no detached spawn.
+- The caller owns the mailbox. Undelivered messages stay there for the caller to drain.
+- Mailboxes are bounded by default in every example.
+- Supervision covers typed failures (`Step.Crash`) and scope cancellation. **A trap aborts the process and skips `defer`**, so never document or imply recovery from traps.
+- Restart decisions are pure (`Restarts.allow`) and take the time as an argument.
+- Reply handles are linear. Forgetting to answer an `ask` must stay a compile error.
+- A timed-out `ask` has an unknown outcome. Never retry it inside the library.
+- Native tasks are OS threads. Aim for dozens of blocking actors, and say so in the README. Many actors on few threads is milestone 5.
+
+## Compiler findings (0.0.22)
+
+- `ask` needs `R: std.Clone`: a value taken from `recv_timeout` through a type parameter counts as a view of the channel, so it is cloned.
+- Trait methods cannot carry a caller's effects, so handlers are inline closures, not an `Actor` trait.
+
+## Syntax that is easy to get wrong
+
+- A closure with typed parameters needs its return type: `{ (mut s: S, move m: M) -> Step => ... }`.
+- Match an owned result with `match move f() { ... }`, or its payload is only a view.
+- `loop { ... continue() }`, not `while true`, when every exit is a `return`.
+- `$$` is a literal dollar sign in a string.
