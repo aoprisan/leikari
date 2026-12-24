@@ -70,6 +70,7 @@ pub fn run<S, M: ?Discard + std.Portable>(
         |mut _s: S| -> Step { Step.Continue },
         |now: u64, _why: str| -> Ruling { rule(history.crash(policy, now)) },
         |_in_hand: bool| -> Pulse { Pulse.Go },
+        |_on: bool| -> () {},
     )
 }
 
@@ -98,6 +99,7 @@ pub fn run_timed<S, M: ?Discard + std.Portable>(
         idle,
         |now: u64, _why: str| -> Ruling { rule(history.crash(policy, now)) },
         |_in_hand: bool| -> Pulse { Pulse.Go },
+        |_on: bool| -> () {},
     )
     agenda.finish(timers)
     exit
@@ -108,7 +110,8 @@ fn rule(granted: Option<u64>) -> Ruling {
 }
 
 /// The one loop every kind of actor runs. `next` waits, `crashed` rules on a restart, and `pulse`
-/// says what the group wants; it is told whether there is something in hand to handle first.
+/// says what the group wants; it is told whether there is something in hand to handle first. `work` hears
+/// when the caller's code starts and ends.
 fn serve<S, M: ?Discard + std.Portable>(
     mailbox: std.sync.Channel<M>,
     init: () -> S from {},
@@ -117,25 +120,32 @@ fn serve<S, M: ?Discard + std.Portable>(
     idle: |mut S| -> Step from {},
     crashed: |u64, str| -> Ruling from {},
     pulse: |bool| -> Pulse from {},
+    work: |bool| -> () from {},
 ) -> Exit needs { std.sys.Clock } {
     let restarts: u64 = 0
-    let state = init()
+    let state = fresh(init, work)
     loop {
         match pulse(false) {
             .Go => {},
-            .Rebuild => { state = init(); restarts = restarts + 1 },
+            .Rebuild => { state = fresh(init, work); restarts = restarts + 1 },
             .Leave => { return .Shutdown { restarts } },
         }
         let step: Step = match move next() {
             .Message { msg } => {
                 // A sibling may have crashed while this actor waited. What it sent since must meet
                 // rebuilt state, so look again before handling. A shutdown waits for this message.
-                if pulse(true) is .Rebuild { state = init(); restarts = restarts + 1 }
-                receive(mut state, move msg)
+                if pulse(true) is .Rebuild { state = fresh(init, work); restarts = restarts + 1 }
+                work(true)
+                let step = receive(mut state, move msg)
+                work(false)
+                step
             },
             .Idle => {
-                if pulse(true) is .Rebuild { state = init(); restarts = restarts + 1 }
-                idle(mut state)
+                if pulse(true) is .Rebuild { state = fresh(init, work); restarts = restarts + 1 }
+                work(true)
+                let step = idle(mut state)
+                work(false)
+                step
             },
             .Quiet => Step.Continue,
             .Ended => {
@@ -150,13 +160,20 @@ fn serve<S, M: ?Discard + std.Portable>(
                 .Leave => { return .Shutdown { restarts } },
                 .Restart { wait_ns } => {
                     if back_off(wait_ns, restarts, pulse) is .Some(exit) { return exit.clone() }
-                    state = init()
+                    state = fresh(init, work)
                     restarts = restarts + 1
                 },
             },
         }
         continue()
     }
+}
+
+fn fresh<S>(init: () -> S from {}, work: |bool| -> () from {}) -> S {
+    work(true)
+    let state = init()
+    work(false)
+    state
 }
 
 /// Sleeps before a restart. `Some` if the actor has to end instead.

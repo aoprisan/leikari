@@ -1,0 +1,176 @@
+namespace leikari.busy_tests
+
+const MS: u64 = 1000000
+
+fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ms * MS)) }
+
+/// `(path, ms)` of everybody at work for at least `ms`.
+fn at_work(g: leikari.Group, ms: u64) -> Vec<(Vec<u64>, u64)> { g.busy(ms * MS).map({ b => (b.path.clone(), b.for_ns / MS) }) }
+
+test "desks: exactly those at work are listed, longest first, and desks are used again" {
+    verify.property(seed: 31, trials: 200) { mut t =>
+        let office = leikari.Office.new()
+        // A plain account: who sits at each desk, with which actor, and since when.
+        let sits: Vec<Option<u64>> = []
+        let since: Vec<Option<(u64, u64)>> = []
+        let good = true
+        let name: u64 = 0
+        let most: u64 = 0
+        for now in 0..t.pick(60) {
+            let here = sits.filter({ x => x.is_some() }).len()
+            let i = if sits.len() > 0 { t.pick(sits.len()) } else { 0 }
+            let act = t.pick(4)
+            if act == 0 || sits.is_empty() {
+                name = name + 1
+                let desk = office.sit([name])
+                if desk == sits.len() { sits.push(.None); since.push(.None) }
+                if sits[desk].is_some() { good = false }
+                sits[desk] = .Some(name)
+                most = std.num.max(most, here + 1)
+            } else if sits[i].is_some() {
+                if act == 1 { office.start(i, .Some(now * 7), now); since[i] = .Some((now, now * 7)) }
+                if act == 2 { office.stop(i); since[i] = .None }
+                if act == 3 { office.rise(i); sits[i] = .None; since[i] = .None }
+            }
+            let least = t.pick(20)
+            let expected: u64 = 0
+            let got = office.busy(now, least)
+            for d in 0..sits.len() {
+                if since[d] is .Some((from, actor)) && sits[d] is .Some(who) && now - from >= least {
+                    expected = expected + 1
+                    if !got.contains(leikari.Busy { path: [who, actor], for_ns: now - from }) { good = false }
+                }
+            }
+            if got.len() != expected { good = false }
+            for k in 1..got.len() { if got[k].for_ns > got[k - 1].for_ns { good = false } }
+        }
+        good && sits.len() <= most
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Msg { Work(u64), Boom }
+
+/// A child whose `init` takes 5 ms and whose handler takes as long as it is told.
+fn child(g: leikari.Group, seat: u64, mailbox: std.sync.Channel<Msg>) -> leikari.Exit needs { std.sys.Clock } {
+    g.run(seat, mailbox, { => nap(5) }, { (mut _s: (), move m: Msg) -> leikari.Step =>
+        match m {
+            .Work(ms) => { nap(ms); leikari.Step.Continue },
+            .Boom => leikari.Step.Crash { reason: "boom" },
+        }
+    })
+}
+
+@tag("vm")
+test "a handler or an init that takes long shows, waiting and backing off do not" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForOne, .{ backoff_ns: 20 * MS }, 2)
+        let a = std.sync.Channel.new<Msg>(4)
+        let b = std.sync.Channel.new<Msg>(4)
+        scope {
+            let ta = fork { child(g, 0, a) }
+            let tb = fork { nap(1); child(g, 1, b) }
+            nap(3)
+            // Both are in `init`, since 0 and 1 ms.
+            assert at_work(g, 0) == [([0], 3), ([1], 2)]
+            assert at_work(g, 3) == [([0], 3)]
+            nap(7)
+            // At 10 ms: both wait for messages.
+            assert g.busy(0).is_empty()
+            let _ = b.send(.Work(100))
+            let _ = a.send(.Boom)
+            nap(15)
+            // At 25 ms: child 0 backs off until 30.
+            assert at_work(g, 0) == [([1], 15)]
+            nap(8)
+            // At 33 ms: child 0 is in `init` again.
+            assert at_work(g, 0) == [([1], 23), ([0], 3)]
+            nap(60)
+            assert at_work(g, 80) == [([1], 83)]
+            assert at_work(g, 84).is_empty()
+            nap(20)
+            assert g.busy(0).is_empty()
+            g.shutdown()
+            let _ = std.tasks.Task.join_ok(move ta)
+            let _ = std.tasks.Task.join_ok(move tb)
+        }
+        assert g.busy(0).is_empty()
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move a)
+        std.sync.Channel.release(move b)
+    }
+}
+
+@tag("vm")
+test "a tree shows its nested actors, idle calls and pool actors with their path" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForOne, .{}, 2)
+        let quiet = std.sync.Channel.new<Msg>(1)
+        let timers = leikari.Timers.new<Msg>()
+        let p = leikari.Pool.new<bool, u64>(9, 4, 4, .{})
+        scope {
+            let branch = fork {
+                g.run_group(1, .OneForOne, .{}, 2, { (inner: leikari.Group) -> () =>
+                    scope {
+                        let idler = fork {
+                            inner.run_timed(0, quiet, timers, .Some(10 * MS), { => () },
+                                { (mut _s: (), move _m: Msg) -> leikari.Step => leikari.Step.Continue },
+                                { (mut _s: ()) -> leikari.Step => nap(200); leikari.Step.Stop })
+                        }
+                        let pool = fork {
+                            inner.run_pool(1, p, 2, { (_a: u64) -> bool => true },
+                                { (_a: u64, mut _s: bool, move ms: u64) -> leikari.Step => nap(ms); leikari.Step.Continue })
+                        }
+                        let _ = std.tasks.Task.join_ok(move idler)
+                        let _ = std.tasks.Task.join_ok(move pool)
+                    }
+                })
+            }
+            assert p.try_send(8, 60) is .Ok(_)
+            assert p.try_send(3, 90) is .Ok(_)
+            nap(50)
+            let seen = at_work(g, 0)
+            assert seen.len() == 3
+            // Both workers began within 5 ms, the idle call 10 ms after its actor.
+            assert seen.contains(([1, 1, 8], 50)) && seen.contains(([1, 1, 3], 50))
+            assert seen[2].0 == [1, 0] && seen[2].1 >= 35 && seen[2].1 <= 40
+            nap(100)
+            assert at_work(g, 0).map({ x => x.0.clone() }) == [[1u64, 0]]
+            p.close()
+            let _ = std.tasks.Task.join_ok(move branch)
+        }
+        assert g.busy(0).is_empty()
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move quiet)
+        let _ = leikari.Timers.into_vec(move timers)
+        let _ = leikari.Pool.finish(move p)
+    }
+}
+
+@timeout(ms: 20000)
+test "on real threads: a stuck handler is found while others go on" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let g = leikari.Group.new(.OneForOne, .{}, 2)
+        let a = std.sync.Channel.new<Msg>(4)
+        let b = std.sync.Channel.new<Msg>(4)
+        let found = scope {
+            let ta = fork { child(g, 0, a) }
+            let tb = fork { child(g, 1, b) }
+            let _ = a.send(.Work(500))
+            for _ in 0..50 { let _ = b.send(.Work(1)) }
+            nap(250)
+            let found = g.busy(150 * MS)
+            g.shutdown()
+            let _ = std.tasks.Task.join_ok(move ta)
+            let _ = std.tasks.Task.join_ok(move tb)
+            found
+        }
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move a)
+        std.sync.Channel.release(move b)
+        assert found.len() == 1
+        assert found[0].path == [0]
+    }
+}
