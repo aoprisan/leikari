@@ -1,0 +1,64 @@
+/// Tutorial 6: a group inside a group.
+namespace leikari_examples.tutorial.trees
+
+const MS: u64 = 1000000
+
+@derive(Copy)
+enum Msg { Work, Boom }
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+fn child(g: leikari.Group, number: u64, mailbox: std.sync.Channel<Msg>) -> leikari.Exit needs { std.sys.Clock } {
+    g.run(number, mailbox, { => () }, { (mut _s: (), move m: Msg) -> leikari.Step =>
+        match m { .Work => leikari.Step.Continue, .Boom => leikari.Step.Crash { reason: "sensor lost" } }
+    })
+}
+
+/// Waits for the next crash and prints it.
+fn report(g: leikari.Group) needs { std.sys.Clock, std.sys.Stdio } {
+    loop {
+        if g.next_crash() is .Some(c) { say("crash at ${c.path}: ${c.reason}, ${c.verdict}"); return }
+        std.sys.Clock.sleep(std.time.nanos(MS))
+        continue()
+    }
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let plant = leikari.Group.new(.OneForOne, .{ max_restarts: 3 }, 2)
+        let store = std.sync.Channel.new<Msg>(8)
+        let sensor = std.sync.Channel.new<Msg>(8)
+        let motor = std.sync.Channel.new<Msg>(8)
+        let starts = std.sync.Atomic.new(0u64)
+        let (a, b) = scope {
+            let a = fork { child(plant, 0, store) }
+            let b = fork {
+                // One crash is one too many for this line: it gives up, and the plant starts it anew.
+                plant.run_group(1, .OneForAll, .{ max_restarts: 0 }, 2, { (line: leikari.Group) -> () =>
+                    let _ = starts.fetch_add(1, .SeqCst)
+                    scope {
+                        let s = fork { child(line, 0, sensor) }
+                        let m = fork { child(line, 1, motor) }
+                        let _ = std.tasks.Task.join_ok(move s)
+                        let _ = std.tasks.Task.join_ok(move m)
+                    }
+                })
+            }
+            let _ = sensor.send(.Boom)
+            report(plant)
+            report(plant)
+            // The second crash needs the line to be running again.
+            let _ = sensor.send(.Boom)
+            report(plant)
+            report(plant)
+            plant.shutdown()
+            (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b))
+        }
+        say("store: $a")
+        say("line:  $b, started ${std.sync.Atomic.into_inner(move starts)} times")
+        leikari.Group.release(move plant)
+        std.sync.Channel.release(move store)
+        std.sync.Channel.release(move sensor)
+        std.sync.Channel.release(move motor)
+    }
+}

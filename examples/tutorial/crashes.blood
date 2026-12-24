@@ -1,0 +1,44 @@
+/// Tutorial 2: crashes, restarts and giving up.
+namespace leikari_examples.tutorial.crashes
+
+const MS: u64 = 1000000
+
+@derive(Copy, Show)
+enum Msg { Add(u64), Boom }
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+fn count(mailbox: std.sync.Channel<Msg>) -> leikari.Exit needs { std.sys.Clock, std.sys.Stdio } {
+    let policy: leikari.Policy = .{ max_restarts: 2, window_ns: 5000 * MS, backoff_ns: 20 * MS, max_backoff_ns: 1000 * MS }
+    leikari.run(mailbox, policy,
+        { =>
+            say("fresh state")
+            0u64
+        },
+        { (mut total: u64, move m: Msg) -> leikari.Step =>
+            match m {
+                .Add(k) => {
+                    total = total + k
+                    say("total: $total")
+                    leikari.Step.Continue
+                },
+                .Boom => {
+                    say("crash")
+                    leikari.Step.Crash { reason: "boom" }
+                },
+            }
+        })
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let mailbox = std.sync.Channel.new<Msg>(16)
+        for m in [Msg.Add(5), .Boom, .Add(1), .Boom, .Boom, .Add(7)] { let _ = mailbox.send(m) }
+        let exit = scope {
+            let actor = fork { count(mailbox) }
+            std.tasks.Task.join_ok(move actor)
+        }
+        say("ended: $exit")
+        say("unread: ${std.sync.Channel.into_vec(move mailbox)}")
+    }
+}

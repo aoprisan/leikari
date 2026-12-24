@@ -1,0 +1,50 @@
+/// Tutorial 8: finding a stuck actor, and starting, restarting and stopping one child.
+namespace leikari_examples.tutorial.watching
+
+const MS: u64 = 1000000
+
+@derive(Copy)
+enum Msg { Slow(u64) }
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ms * MS)) }
+
+fn child(g: leikari.Group, number: u64, mailbox: std.sync.Channel<Msg>, done: std.sync.Atomic<u64>) -> leikari.Exit needs { std.sys.Clock } {
+    g.run(number, mailbox, { => 0u64 }, { (mut _handled: u64, move m: Msg) -> leikari.Step =>
+        match m { .Slow(ms) => nap(ms) }
+        let _ = done.fetch_add(1, .SeqCst)
+        leikari.Step.Continue
+    })
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let g = leikari.Group.new(.OneForOne, .{}, 1)
+        let mailbox = std.sync.Channel.new<Msg>(8)
+        let done = std.sync.Atomic.new(0u64)
+        scope {
+            let old = fork { child(g, 0, mailbox, done) }
+            let _ = mailbox.send(.Slow(400))
+            // Who has been at one message for 100 ms or more?
+            while g.busy(100 * MS).is_empty() { nap(5) }
+            for b in g.busy(100 * MS) { say("stuck: ${b.path}") }
+
+            // Takes effect once the handler has returned.
+            say("restart: ${g.restart(0)}")
+            let _ = mailbox.send(.Slow(0))
+            while done.load(.SeqCst) < 2 { nap(1) }
+
+            say("stop: ${g.stop(0)}")
+            say("old: ${std.tasks.Task.join_ok(move old)}")
+
+            // The number is free again.
+            let new = fork { child(g, 0, mailbox, done) }
+            std.sync.Channel.close(mailbox)
+            say("new: ${std.tasks.Task.join_ok(move new)}")
+        }
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move mailbox)
+        let _ = std.sync.Atomic.into_inner(move done)
+    }
+}

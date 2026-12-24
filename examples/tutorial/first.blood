@@ -1,0 +1,36 @@
+/// Tutorial 1: one actor, one mailbox.
+namespace leikari_examples.tutorial.first
+
+@derive(Copy, Show)
+enum Msg { Add(u64), Quit }
+
+struct Counter { total: u64 }
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+fn count(mailbox: std.sync.Channel<Msg>) -> leikari.Exit needs { std.sys.Clock, std.sys.Stdio } {
+    leikari.run(mailbox, .{}, { => Counter { total: 0 } }, { (mut c: Counter, move m: Msg) -> leikari.Step =>
+        match m {
+            .Add(k) => {
+                c.total = c.total + k
+                say("total: ${c.total}")
+                leikari.Step.Continue
+            },
+            .Quit => leikari.Step.Stop,
+        }
+    })
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let mailbox = std.sync.Channel.new<Msg>(16)
+        let exit = scope {
+            let actor = fork { count(mailbox) }
+            for m in [Msg.Add(1), .Add(2), .Add(3), .Quit, .Add(9)] { let _ = mailbox.send(m) }
+            std.tasks.Task.join_ok(move actor)
+        }
+        let unread = std.sync.Channel.into_vec(move mailbox)
+        say("ended: $exit")
+        say("unread: $unread")
+    }
+}

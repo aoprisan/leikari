@@ -1,0 +1,74 @@
+/// Tutorial 3: request and reply, and the ways it can fail.
+namespace leikari_examples.tutorial.asking
+
+const MS: u64 = 1000000
+
+enum Msg {
+    Set(u64),
+    Get { to: std.sync.Sink<u64> },
+    /// Answers too late.
+    Slow { to: std.sync.Sink<u64> },
+    /// Crashes with the question in hand.
+    Bad { to: std.sync.Sink<u64> },
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+fn thermostat(mailbox: std.sync.Channel<Msg>) -> leikari.Exit needs { std.sys.Clock } {
+    leikari.run(mailbox, .{}, { => 20u64 }, { (mut target: u64, move m: Msg) -> leikari.Step =>
+        match move m {
+            .Set(t) => { target = t },
+            .Get { to } => leikari.answer(move to, target),
+            .Slow { to } => {
+                std.sys.Clock.sleep(std.time.nanos(300 * MS))
+                leikari.answer(move to, target)
+            },
+            .Bad { to } => {
+                // The handle has to go somewhere, or this does not compile.
+                std.sync.Sink.release(move to)
+                return leikari.Step.Crash { reason: "bad question" }
+            },
+        }
+        leikari.Step.Continue
+    })
+}
+
+fn drop_unread(move m: Msg) {
+    match move m { .Set(_) => {}, .Get { to } | .Slow { to } | .Bad { to } => std.sync.Sink.release(move to) }
+}
+
+/// Sends without an answer. What could not be sent may hold a reply handle, so it is dropped properly.
+fn tell(mailbox: std.sync.Channel<Msg>, move m: Msg) {
+    match move mailbox.send(move m) { .Ok(_) => {}, .Err(.Full { item } | .Closed { item }) => drop_unread(move item) }
+}
+
+fn outcome(move result: Result<u64, leikari.AskError<Msg>>) -> str {
+    match move result {
+        .Ok(v) => "answer $v",
+        .Err(.NoReply) => "no reply: it will never come",
+        .Err(.Timeout) => "timeout: it may still have been handled",
+        .Err(.Undelivered { msg }) => { drop_unread(move msg); "undelivered: the actor never saw it" },
+        .Err(.Full { msg }) => { drop_unread(move msg); "full: the actor never saw it" },
+    }
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let mailbox = std.sync.Channel.new<Msg>(8)
+        scope {
+            let actor = fork { thermostat(mailbox) }
+            tell(mailbox, .Set(23))
+            let got = leikari.ask(mailbox, 1000 * MS, { (move to: std.sync.Sink<u64>) -> Msg => Msg.Get { to: move to } })
+            say("get:  ${outcome(move got)}")
+            let bad = leikari.ask(mailbox, 1000 * MS, { (move to: std.sync.Sink<u64>) -> Msg => Msg.Bad { to: move to } })
+            say("bad:  ${outcome(move bad)}")
+            let slow = leikari.ask(mailbox, 50 * MS, { (move to: std.sync.Sink<u64>) -> Msg => Msg.Slow { to: move to } })
+            say("slow: ${outcome(move slow)}")
+            std.sync.Channel.close(mailbox)
+            let late = leikari.ask(mailbox, 50 * MS, { (move to: std.sync.Sink<u64>) -> Msg => Msg.Get { to: move to } })
+            say("late: ${outcome(move late)}")
+            let _ = std.tasks.Task.join_ok(move actor)
+        }
+        std.sync.Channel.close_drain(move mailbox) { move m => drop_unread(move m) }
+    }
+}

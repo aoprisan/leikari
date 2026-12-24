@@ -17,7 +17,11 @@ check:
 test *args:
     blood test {{args}}
 
-ci: fetch check test
+ci: fetch check test docs
+
+# Check the tutorial's code and output against the real programs, and the links
+docs:
+    python3 docs/check.py
 
 # Run every schedule test under more interleavings
 seeds count="200":

@@ -1,0 +1,36 @@
+/// Tutorial 4: messages to self, and being idle.
+namespace leikari_examples.tutorial.timers
+
+const MS: u64 = 1000000
+
+@derive(Copy)
+enum Msg { Tick }
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let mailbox = std.sync.Channel.new<Msg>(1)
+        let timers = leikari.Timers.new<Msg>()
+        timers.after(0, .Tick)
+        let exit = scope {
+            let actor = fork {
+                leikari.run_timed(mailbox, timers, .{}, .Some(200 * MS), { => 0u64 },
+                    { (mut ticks: u64, move _m: Msg) -> leikari.Step =>
+                        ticks = ticks + 1
+                        say("tick $ticks")
+                        if ticks < 3 { timers.after(20 * MS, .Tick) }
+                        leikari.Step.Continue
+                    },
+                    { (mut ticks: u64) -> leikari.Step =>
+                        say("quiet after $ticks ticks")
+                        leikari.Step.Stop
+                    })
+            }
+            std.tasks.Task.join_ok(move actor)
+        }
+        say("ended: $exit")
+        std.sync.Channel.release(move mailbox)
+        say("timers left: ${leikari.Timers.into_vec(move timers).len()}")
+    }
+}
