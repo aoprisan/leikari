@@ -7,6 +7,18 @@ pub enum Strategy {
     OneForOne,
     /// Every running child starts over with fresh state.
     OneForAll,
+    /// The child that crashed and every running child with a higher number start over. For children
+    /// that depend on earlier ones: those the crash cannot have touched keep their state.
+    RestForOne,
+}
+
+/// Whether a crash of child `crashed` makes child `other` start over.
+fn Strategy.restarts(s: Strategy, crashed: u64, other: u64) -> bool {
+    match s {
+        .OneForOne => other == crashed,
+        .OneForAll => true,
+        .RestForOne => other >= crashed,
+    }
 }
 
 @derive(Copy, Eq, Hash)
@@ -19,28 +31,26 @@ struct Roster {
     strategy: Strategy,
     seats: Vec<Seat>,
     history: Restarts,
-    /// Goes up whenever all children have to start over.
-    epoch: u64,
-    /// The epoch each child's state was built in.
-    seen: Vec<u64>,
+    /// Children that have to start over because of a sibling and have not yet done so.
+    outdated: Vec<bool>,
     stopping: bool,
 }
 
 fn Roster.new(strategy: Strategy, children: u64) -> Roster {
     let seats: Vec<Seat> = []
-    let seen: Vec<u64> = []
+    let outdated: Vec<bool> = []
     for _ in 0..children {
         seats.push(.Empty)
-        seen.push(0)
+        outdated.push(false)
     }
-    Roster { strategy, seats, history: Restarts.new(), epoch: 0, seen, stopping: false }
+    Roster { strategy, seats, history: Restarts.new(), outdated, stopping: false }
 }
 
 /// Seats a child. False if the seat was used before.
 fn Roster.enter(mut r: Roster, child: u64) -> bool {
     if r.seats[child] != .Empty { return false }
     r.seats[child] = .Running
-    r.seen[child] = r.epoch
+    r.outdated[child] = false
     true
 }
 
@@ -58,8 +68,8 @@ fn Roster.may_leave(r: Roster, child: u64) -> bool {
 /// What `child` has to do now. Rebuilding comes before leaving, so a message already in hand never
 /// meets stale state.
 fn Roster.look(mut r: Roster, child: u64) -> Pulse {
-    if r.seen[child] != r.epoch {
-        r.seen[child] = r.epoch
+    if r.outdated[child] {
+        r.outdated[child] = false
         return .Rebuild
     }
     if r.may_leave(child) { .Leave } else { .Go }
@@ -71,9 +81,11 @@ fn Roster.crash(mut r: Roster, child: u64, policy: Policy, now: u64) -> Ruling {
     if r.stopping { return .Leave }
     match r.history.crash(policy, now) {
         .Some(wait_ns) => {
-            if r.strategy == .OneForAll { r.epoch = r.epoch + 1 }
-            // The child that crashed starts over in any case.
-            r.seen[child] = r.epoch
+            for other in 0..r.seats.len() {
+                if r.seats[other] == .Running && r.strategy.restarts(child, other) { r.outdated[other] = true }
+            }
+            // The child that crashed starts over by itself, not at its next look.
+            r.outdated[child] = false
             .Restart { wait_ns }
         },
         .None => { r.stopping = true; .GiveUp },
@@ -96,8 +108,9 @@ fn Roster.crash(mut r: Roster, child: u64, policy: Policy, now: u64) -> Ruling {
 ///   higher number has ended, then finishes the message in hand and ends with `Shutdown`.
 /// - Mailboxes are untouched by restarts and shutdown: queued messages stay for the restarted
 ///   child, or for the caller. Only the message that crashed is gone.
-/// - Under `OneForAll` a child rebuilds its state before it handles anything sent after the crash,
-///   but a message it was already handling runs to its end on the old state.
+/// - Under `OneForAll` and `RestForOne` a sibling that has to start over rebuilds its state before it
+///   handles anything sent after the crash, but a message it was already handling runs to its end on
+///   the old state. It does not wait for the backoff of the child that crashed, or for its `init`.
 /// - A child that ends on its own (`Stop`, or a closed mailbox) is not restarted and does not
 ///   affect the others.
 ///
