@@ -1,0 +1,407 @@
+namespace leikari.group_tests
+
+const MS: u64 = 1000000
+
+// ---- the model ----
+
+@derive(Copy, Eq)
+enum Mutant {
+    /// The library's own `Roster`, looked at as `serve` does.
+    None,
+    LeavesInAnyOrder,
+    RestartsDuringShutdown,
+    CountsPerChild,
+    /// Handles a message without looking again after the wait.
+    LooksOnlyBeforeWaiting,
+    LeavesBeforeRebuilding,
+}
+
+@derive(Copy, Eq, Hash)
+enum Act {
+    /// The child looks up between two messages and does what it is told.
+    Look(u64),
+    /// It takes a message out of its mailbox.
+    Take(u64),
+    /// It handles the message in hand.
+    Handle(u64),
+    Crash(u64),
+    Finish(u64),
+    /// Child 0 sends another child a message that carries the epoch of the state it came from.
+    Send(u64),
+    Shutdown,
+}
+
+@derive(Eq, Hash)
+struct World {
+    roster: leikari.Roster,
+    /// Epoch of the state each child really holds.
+    built: Vec<u64>,
+    mailbox: Vec<Option<u64>>,
+    hand: Vec<Option<u64>>,
+    granted: u64,
+    wrong_order: bool,
+    late_restart: bool,
+    stale: bool,
+}
+
+const LIMIT: u64 = 2
+
+@derive(Copy)
+struct Supervision { strategy: leikari.Strategy, children: u64, mutant: Mutant }
+
+fn look(m: Supervision, mut w: World, child: u64) -> leikari.Pulse {
+    let stopping = w.roster.stopping
+    match m.mutant {
+        .LeavesInAnyOrder if stopping => .Leave,
+        .LeavesBeforeRebuilding if w.roster.may_leave(child) => .Leave,
+        _ => w.roster.look(child),
+    }
+}
+
+fn crash(m: Supervision, mut w: World, child: u64) -> leikari.Ruling {
+    let p: leikari.Policy = .{ max_restarts: LIMIT }
+    if m.mutant == .RestartsDuringShutdown && w.roster.stopping { return .Restart { wait_ns: 0 } }
+    if m.mutant == .CountsPerChild { w.roster.history = leikari.Restarts.new() }
+    w.roster.crash(child, p, 0)
+}
+
+impl verify.Model<World, Act> for Supervision {
+    fn init(m: Self, mut out: Vec<World>) {
+        let w = World {
+            roster: leikari.Roster.new(m.strategy, m.children), built: [], mailbox: [], hand: [],
+            granted: 0, wrong_order: false, late_restart: false, stale: false,
+        }
+        for child in 0..m.children {
+            let _ = w.roster.enter(child)
+            w.built.push(0)
+            w.mailbox.push(.None)
+            w.hand.push(.None)
+        }
+        out.push(w)
+    }
+    fn actions(m: Self, w: World, mut out: Vec<Act>) {
+        // A state that is already wrong needs no successors.
+        if w.wrong_order || w.late_restart || w.stale || w.granted > LIMIT { return }
+        out.push(.Shutdown)
+        for child in 0..m.children {
+            out.push(.Look(child))
+            out.push(.Take(child))
+            out.push(.Handle(child))
+            out.push(.Crash(child))
+            out.push(.Finish(child))
+            if child > 0 { out.push(.Send(child)) }
+        }
+    }
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        let next = w.clone()
+        if a is .Shutdown {
+            if w.roster.stopping { return .None }
+            next.roster.stopping = true
+            return .Some(next)
+        }
+        let child = match a {
+            .Look(c) | .Take(c) | .Handle(c) | .Crash(c) | .Finish(c) => c,
+            .Send(_) | .Shutdown => 0,
+        }
+        if w.roster.seats[child] != .Running { return .None }
+        let busy = w.hand[child].is_some()
+        match a {
+            .Look(_) => {
+                if busy { return .None }
+                match look(m, mut next, child) {
+                    .Go => {},
+                    .Rebuild => { next.built[child] = next.roster.epoch },
+                    .Leave => {
+                        next.roster.exit(child)
+                        for later in child + 1..m.children {
+                            if w.roster.seats[later] == .Running { next.wrong_order = true }
+                        }
+                    },
+                }
+            },
+            .Take(_) => {
+                if busy || w.mailbox[child].is_none() { return .None }
+                next.hand[child] = w.mailbox[child]
+                next.mailbox[child] = .None
+            },
+            .Handle(_) => {
+                let .Some(sent_in) = w.hand[child] else { return .None }
+                next.hand[child] = .None
+                if m.mutant != .LooksOnlyBeforeWaiting && look(m, mut next, child) == .Rebuild {
+                    next.built[child] = next.roster.epoch
+                }
+                next.stale = next.built[child] < sent_in
+            },
+            .Crash(_) => {
+                next.hand[child] = .None
+                match crash(m, mut next, child) {
+                    .Restart { .. } => {
+                        next.granted = w.granted + 1
+                        next.built[child] = next.roster.epoch
+                        next.late_restart = w.roster.stopping
+                    },
+                    .GiveUp | .Leave => next.roster.exit(child),
+                }
+            },
+            .Finish(_) => next.roster.exit(child),
+            .Send(to) => {
+                if w.mailbox[to].is_some() { return .None }
+                next.mailbox[to] = .Some(w.built[0])
+            },
+            .Shutdown => {},
+        }
+        .Some(next)
+    }
+    fn check(m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        if w.wrong_order { broken.push(verify.FailureId.invariant("leave", .Custom("before a later child"))) }
+        if w.late_restart { broken.push(verify.FailureId.invariant("crash", .Custom("restarted during shutdown"))) }
+        if w.granted > LIMIT { broken.push(verify.FailureId.invariant("crash", .Custom("over the group's limit"))) }
+        if w.stale { broken.push(verify.FailureId.invariant("handle", .Custom("stale state"))) }
+        // A shutdown can always go on: the last running child may leave.
+        if w.roster.stopping {
+            let last: Option<u64> = .None
+            for child in 0..m.children { if w.roster.seats[child] == .Running { last = .Some(child) } }
+            if last is .Some(child) && !w.roster.may_leave(child) {
+                broken.push(verify.FailureId.invariant("leave", .Custom("stuck")))
+            }
+        }
+    }
+}
+
+impl verify.Named<Act> for Supervision {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Look(c) => "look $c", .Take(c) => "take $c", .Handle(c) => "handle $c",
+            .Crash(c) => "crash $c", .Finish(c) => "finish $c", .Send(c) => "send $c",
+            .Shutdown => "shutdown",
+        }
+    }
+}
+
+fn explore(strategy: leikari.Strategy, children: u64, mutant: Mutant) -> verify.Proof<Act> {
+    verify.spec<Supervision, World, Act>(Supervision { strategy, children, mutant })
+        .try_explore(.{ name: "group" }).verdict
+}
+
+@timeout(ms: 120000)
+test "model: a group shuts down in reverse, shares one limit and never uses stale state" {
+    for strategy in [leikari.Strategy.OneForOne, .OneForAll] {
+        for children in 1u64..=3 { explore(strategy, children, .None).assert_proved() }
+    }
+}
+
+test "model: broken groups are caught for the right reason" {
+    verify.assert_all_break([
+        verify.breaks("leaves in any order", explore(.OneForOne, 2, .LeavesInAnyOrder),
+            op: .Some("leave"), kind: .Some(.Custom("before a later child"))),
+        verify.breaks("restarts during shutdown", explore(.OneForOne, 2, .RestartsDuringShutdown),
+            op: .Some("crash"), kind: .Some(.Custom("restarted during shutdown"))),
+        verify.breaks("counts per child", explore(.OneForOne, 2, .CountsPerChild),
+            op: .Some("crash"), kind: .Some(.Custom("over the group's limit"))),
+        verify.breaks("looks only before waiting", explore(.OneForAll, 2, .LooksOnlyBeforeWaiting),
+            op: .Some("handle"), kind: .Some(.Custom("stale state"))),
+        verify.breaks("leaves before rebuilding", explore(.OneForAll, 2, .LeavesBeforeRebuilding),
+            op: .Some("handle"), kind: .Some(.Custom("stale state"))),
+    ])
+}
+
+// ---- real actors ----
+
+@derive(Copy)
+enum Msg { Add(u64), Boom, Quit }
+
+/// Counts, and notes `child * 1000 + total` after every message.
+fn count(g: leikari.Group, child: u64, mailbox: std.sync.Channel<Msg>, log: std.sync.Channel<u64>) -> leikari.Exit needs { std.sys.Clock } {
+    let exit = g.run(child, mailbox, { => 0u64 }, { (mut n: u64, move m: Msg) -> leikari.Step =>
+        match m {
+            .Add(k) => {
+                n = n + k
+                let _ = log.send(child * 1000 + n)
+                leikari.Step.Continue
+            },
+            .Boom => leikari.Step.Crash { reason: "boom" },
+            .Quit => leikari.Step.Stop,
+        }
+    })
+    let _ = log.send(child * 1000 + 999)
+    exit
+}
+
+fn nap(ns: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ns)) }
+
+/// Two children: child 0 has counted to 5, then child 1 crashes, then child 0 gets another 1.
+fn crash_next_door(strategy: leikari.Strategy) -> (Vec<u64>, leikari.Exit, leikari.Exit) needs { std.sys.Clock, std.tasks.Tasks } {
+    let g = leikari.Group.new(strategy, .{}, 2)
+    let a = std.sync.Channel.new<Msg>(8)
+    let b = std.sync.Channel.new<Msg>(8)
+    let log = std.sync.Channel.new<u64>(0)
+    let (x, y) = scope {
+        let ta = fork { count(g, 0, a, log) }
+        let tb = fork { count(g, 1, b, log) }
+        let _ = a.send(.Add(5))
+        nap(20 * MS)
+        let _ = b.send(.Boom)
+        nap(20 * MS)
+        let _ = a.send(.Add(1))
+        nap(20 * MS)
+        g.shutdown()
+        (std.tasks.Task.join_ok(move ta), std.tasks.Task.join_ok(move tb))
+    }
+    leikari.Group.release(move g)
+    std.sync.Channel.release(move a)
+    std.sync.Channel.release(move b)
+    (std.sync.Channel.into_vec(move log), x, y)
+}
+
+@tag("vm")
+test "one-for-one leaves the sibling's state alone" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (log, a, b) = crash_next_door(.OneForOne)
+        assert log == [5, 6, 1999, 999]
+        assert a == .Shutdown { restarts: 0 }
+        assert b == .Shutdown { restarts: 1 }
+    }
+}
+
+@tag("vm")
+test "one-for-all rebuilds the sibling's state too" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (log, a, b) = crash_next_door(.OneForAll)
+        assert log == [5, 1, 1999, 999]
+        assert a == .Shutdown { restarts: 1 }
+        assert b == .Shutdown { restarts: 1 }
+    }
+}
+
+@timeout(ms: 20000)
+test "on real threads: both strategies behave the same" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let (one, _, _) = crash_next_door(.OneForOne)
+        assert one == [5, 6, 1999, 999]
+        let (all, _, _) = crash_next_door(.OneForAll)
+        assert all == [5, 1, 1999, 999]
+    }
+}
+
+@tag("vm")
+test "crashes add up over the group, and giving up ends it last child first" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForOne, .{ max_restarts: 1 }, 3)
+        let boxes: Vec<std.sync.Channel<Msg>> = [std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8)]
+        let log = std.sync.Channel.new<u64>(0)
+        let (a, b, c) = scope {
+            let ta = fork { count(g, 0, boxes[0], log) }
+            let tb = fork { count(g, 1, boxes[1], log) }
+            let tc = fork { count(g, 2, boxes[2], log) }
+            nap(MS)
+            let _ = boxes[2].send(.Boom)
+            nap(20 * MS)
+            let _ = boxes[1].send(.Boom)
+            let _ = boxes[1].send(.Add(1))
+            (std.tasks.Task.join_ok(move ta), std.tasks.Task.join_ok(move tb), std.tasks.Task.join_ok(move tc))
+        }
+        leikari.Group.release(move g)
+        let left: Vec<u64> = []
+        for box in move boxes { left.push(std.sync.Channel.into_vec(move box).len()) }
+        assert std.sync.Channel.into_vec(move log) == [1999, 2999, 999]
+        assert a == .Shutdown { restarts: 0 }
+        assert b == .GaveUp { restarts: 0, reason: "boom" }
+        assert c == .Shutdown { restarts: 1 }
+        assert left == [0, 1, 0]
+    }
+}
+
+@tag("vm")
+test "a child serves those after it until they have gone" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForOne, .{}, 2)
+        let db = std.sync.Channel.new<Msg>(8)
+        let api = std.sync.Channel.new<Msg>(8)
+        let log = std.sync.Channel.new<u64>(0)
+        let (a, b) = scope {
+            let ta = fork { count(g, 0, db, log) }
+            let tb = fork {
+                g.run(1, api, { => () }, { (mut _s: (), move _m: Msg) -> leikari.Step =>
+                    // The shutdown comes while this handler is busy. It still needs the database.
+                    nap(50 * MS)
+                    let _ = db.send(.Add(7))
+                    leikari.Step.Continue
+                })
+            }
+            let _ = api.send(.Quit)
+            nap(10 * MS)
+            g.shutdown()
+            (std.tasks.Task.join_ok(move ta), std.tasks.Task.join_ok(move tb))
+        }
+        leikari.Group.release(move g)
+        let unread = std.sync.Channel.into_vec(move db).len()
+        std.sync.Channel.release(move api)
+        let seen = std.sync.Channel.into_vec(move log)
+        assert a == .Shutdown { restarts: 0 }
+        assert b == .Shutdown { restarts: 0 }
+        // Handled before the database left, or still in its mailbox: never lost.
+        assert (seen == [7, 999] && unread == 0) || (seen == [999] && unread == 1)
+    }
+}
+
+@tag("vm")
+test "a child that ends by itself is not restarted and does not hold up a shutdown" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForAll, .{}, 3)
+        let a = std.sync.Channel.new<Msg>(8)
+        let b = std.sync.Channel.new<Msg>(8)
+        let log = std.sync.Channel.new<u64>(0)
+        let (x, y) = scope {
+            // Child 2 never starts.
+            let ta = fork { count(g, 0, a, log) }
+            let tb = fork { count(g, 1, b, log) }
+            let _ = b.send(.Quit)
+            nap(20 * MS)
+            let _ = a.send(.Boom)
+            nap(20 * MS)
+            g.shutdown()
+            (std.tasks.Task.join_ok(move ta), std.tasks.Task.join_ok(move tb))
+        }
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move a)
+        std.sync.Channel.release(move b)
+        assert std.sync.Channel.into_vec(move log) == [1999, 999]
+        assert x == .Shutdown { restarts: 1 }
+        assert y == .Stopped { restarts: 0 }
+    }
+}
+
+@tag("vm")
+test "a shutdown cuts a long backoff short, and timers stay with the caller" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = leikari.Group.new(.OneForOne, .{ backoff_ns: 3600000 * MS }, 1)
+        let mailbox = std.sync.Channel.new<Msg>(8)
+        let timers = leikari.Timers.new<Msg>()
+        let exit = scope {
+            let actor = fork {
+                g.run_timed(0, mailbox, timers, .None, { => () },
+                    { (mut _s: (), move m: Msg) -> leikari.Step =>
+                        if m is .Add(k) { timers.after(k * MS, .Boom) }
+                        if m is .Boom { leikari.Step.Crash { reason: "boom" } } else { leikari.Step.Continue }
+                    },
+                    { (mut _s: ()) -> leikari.Step => leikari.Step.Continue })
+            }
+            let _ = mailbox.send(.Add(500))
+            let _ = mailbox.send(.Add(3))
+            nap(30 * MS)
+            g.shutdown()
+            std.tasks.Task.join_ok(move actor)
+        }
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move mailbox)
+        assert exit == .Shutdown { restarts: 0 }
+        assert std.sys.Clock.now() < 60 * MS
+        assert leikari.Timers.into_vec(move timers).len() == 1
+    }
+}

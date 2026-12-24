@@ -32,11 +32,11 @@ pub enum Exit {
 }
 
 /// What a crash leads to.
-@derive(Copy)
+@derive(Copy, Eq)
 enum Ruling { Restart { wait_ns: u64 }, GiveUp, Leave }
 
 /// What the actor's group wants from it between two messages.
-@derive(Copy)
+@derive(Copy, Eq)
 enum Pulse { Go, Rebuild, Leave }
 
 /// What a wait between two messages ended with.

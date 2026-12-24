@@ -127,11 +127,13 @@ fn explore(mutant: Mutant, max_restarts: u64, window_ns: u64) -> verify.Proof<Ac
 }
 
 test "model: no window holds more restarts than allowed, and giving up is final" {
-    for max_restarts in 0u64..=3 {
-        for window_ns in [1u64, 3, 4] {
-            explore(.None, max_restarts, window_ns).assert_proved()
-        }
+    for max_restarts in 0u64..=2 {
+        for window_ns in [1u64, 3, 4] { explore(.None, max_restarts, window_ns).assert_proved() }
     }
+}
+
+test "model: the same with room for three restarts" {
+    for window_ns in [1u64, 3, 4] { explore(.None, 3, window_ns).assert_proved() }
 }
 
 test "model: broken variants are caught for the right reason" {
