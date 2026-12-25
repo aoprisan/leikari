@@ -147,6 +147,8 @@ pub struct Pool<S, M> {
     priv budget: u64,
     /// Actors with mail, in the order they got it.
     priv line: std.sync.Channel<u64>,
+    /// For workers that found nobody in line.
+    bell: Bell,
     /// Actors that a handler has just sent to, one per worker. They run next and skip the line.
     seats: Seats,
     priv sleepers: std.sync.Mutex<Vec<Sleeper>>,
@@ -199,6 +201,7 @@ pub fn Pool.new<S: std.Portable, M: ?Discard + std.Portable>(
         generation: std.sync.Atomic.new(0u64),
         shut: std.sync.Atomic.new(false),
         line: std.sync.Channel.unbounded<u64>(),
+        bell: Bell.new(),
         seats: Seats.new(),
         sleepers: std.sync.Mutex.new(Vec.new<Sleeper>()),
         open: std.sync.Atomic.new(0u64),
@@ -321,15 +324,16 @@ fn Slot.raise<S, M: ?Discard>(s: Slot<S, M>, next: |u64| -> u64 from {}) -> bool
 /// Takes no more messages. The workers handle what is queued and then return.
 pub fn Pool.close<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) {
     p.closing.store(true, .SeqCst)
-    if p.open.load(.SeqCst) == 0 { std.sync.Channel.close(p.line) }
+    if p.open.load(.SeqCst) == 0 { p.end_line() }
 }
 
 /// Ends the pool once its workers have returned, and reports on every actor by number.
 pub fn Pool.finish<S: std.Portable, M: ?Discard + std.Portable>(move p: Pool<S, M>) -> Vec<Report<M>> {
-    let Pool { slots, line, sleepers, closing, timers, agenda, crashes, shut, .. } = move p
+    let Pool { slots, line, bell, sleepers, closing, timers, agenda, crashes, shut, .. } = move p
     let closed = std.sync.Atomic.into_inner(move closing)
     let was_shut = std.sync.Atomic.into_inner(move shut)
     std.sync.Channel.release(move line)
+    Bell.release(move bell)
     let _ = std.sync.Mutex.into_inner(move sleepers)
     let _ = std.sync.Mutex.into_inner(move crashes)
     let letters = Vec.new_linear<Letter<M>>()
@@ -401,19 +405,26 @@ fn Pool.serve_line<S: std.Portable, M: ?Discard + std.Portable>(
         p.wake_sleepers()
         let wait_ns = p.fire_timers()
         turns = turns + 1
-        if p.without_waiting(seat, turns) is .Some(actor) {
-            p.turn(actor, init, receive, pulse, note, work)
-            continue()
+        let next = p.without_waiting(seat, turns)
+        if next.is_none() { next = p.first_in_line() }
+        if next.is_none() {
+            p.bell.lie_down()
+            next = p.first_in_line()
+            if next.is_some() { p.bell.get_up() } else {
+                // Looking up now and then finds the sleepers and timers other workers left, and whoever
+                // waits behind a slow handler.
+                match p.bell.rest(wait_ns) {
+                    .Rung => {
+                        next = p.first_in_line()
+                        // More than one worker can do: call another one.
+                        if p.line.len() > 0 { p.bell.ring() }
+                    },
+                    .Quiet => { next = p.seats.take_any() },
+                    .Closed => { return },
+                }
+            }
         }
-        // Looking up now and then finds the sleepers and timers other workers left, and whoever waits
-        // behind a slow handler.
-        match p.line.recv_timeout(wait_ns) {
-            .Ok(actor) => p.turn(actor, init, receive, pulse, note, work),
-            .Err(why) => {
-                if why is .Closed { return }
-                if p.seats.take_any() is .Some(actor) { p.turn(actor, init, receive, pulse, note, work) }
-            },
-        }
+        if next is .Some(actor) { p.turn(actor, init, receive, pulse, note, work) }
         continue()
     }
 }
@@ -424,10 +435,12 @@ fn Pool.without_waiting<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, 
     if turns % (2 * FAIR_TURNS) == 0 {
         if p.seats.take_any() is .Some(actor) { return .Some(actor) }
     } else if turns % FAIR_TURNS == 0 {
-        match p.line.try_recv() { .Ok(actor) => { return .Some(actor) }, .Err(_) => {} }
+        if p.first_in_line() is .Some(actor) { return .Some(actor) }
     }
     match seat { .Some(i) => p.seats.take(i), .None => .None }
 }
+
+fn Pool.first_in_line<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) -> Option<u64> { p.line.try_recv().ok() }
 
 fn Pool.stand_up<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, seat: Option<u64>) {
     let .Some(i) = seat else { return }
@@ -583,7 +596,13 @@ fn Pool.sent<S: std.Portable, M: ?Discard + std.Portable>(
 
 /// Counts `n` messages off. The last one of a closing pool sends the workers home.
 fn Pool.settle<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, n: u64) {
-    if p.open.fetch_sub(n, .SeqCst) == n && p.closing.load(.SeqCst) { std.sync.Channel.close(p.line) }
+    if p.open.fetch_sub(n, .SeqCst) == n && p.closing.load(.SeqCst) { p.end_line() }
+}
+
+/// Sends the workers home.
+fn Pool.end_line<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) {
+    std.sync.Channel.close(p.line)
+    p.bell.close()
 }
 
 /// Puts an actor in line unless it stands there already.
@@ -604,6 +623,7 @@ fn Pool.wake_next<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, ac
 fn Pool.queue<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64) {
     // The line only closes once every message is handled, and then nobody needs a turn.
     let _ = p.line.try_send(actor)
+    p.bell.ring()
 }
 
 /// Notes that a timer is due at `due`.

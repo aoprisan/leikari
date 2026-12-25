@@ -1,0 +1,203 @@
+/// The bell that wakes the workers of a pool: a model of its protocol, step by step, with sequentially
+/// consistent memory. The model has no timeout, so nothing here leans on the look every 5 ms.
+namespace leikari.tests
+
+@derive(Copy, Eq)
+priv enum BellMutant {
+    None,
+    /// Rests without looking for work once more.
+    NoSecondLook,
+    /// Lets others ring again only after it has looked for work.
+    ClearsLate,
+    /// Does not call the next worker when there is more to do.
+    CallsNobody,
+    /// Rings although somebody has already.
+    RingsTwice,
+}
+
+/// Where somebody who rings is: about to see who rests, to swap `rung`, or to pull the rope.
+@derive(Copy, Eq, std.Hash)
+priv enum Ringing { Asks, Swaps, Pulls }
+
+@derive(Copy, Eq, std.Hash)
+priv enum Hand {
+    Looks,
+    LiesDown,
+    LooksAgain,
+    Rests,
+    /// Heard the bell.
+    Woken,
+    /// Has let others ring again. `late` when it took its work first.
+    Up,
+    Took,
+    Rings { step: Ringing, then: bool },
+    /// In a handler, which may take forever.
+    Busy,
+}
+
+@derive(Copy)
+priv struct Ward { items: u64, mutant: BellMutant }
+
+@derive(Eq, std.Hash)
+priv struct WardState {
+    left: u64,
+    line: u64 = 0,
+    resting: u64 = 0,
+    rung: bool = false,
+    rope: u64 = 0,
+    /// The sender while it rings.
+    sender: Option<Ringing> = .None,
+    hands: Vec<Hand> = [.Looks, .Looks],
+}
+
+@derive(Copy, Eq, std.Hash)
+priv enum WardAct { Send, SenderRings, Step { hand: u64 }, Idle }
+
+/// One step of ringing: where it goes on, or `.None` if it is over.
+priv fn pull(m: Ward, mut w: WardState, at: Ringing) -> Option<Ringing> {
+    match at {
+        .Asks => if w.resting == 0 { .None } else { .Some(.Swaps) },
+        .Swaps => {
+            let was = w.rung
+            w.rung = true
+            if was && m.mutant != .RingsTwice { .None } else { .Some(.Pulls) }
+        },
+        .Pulls => {
+            w.rope = w.rope + 1
+            .None
+        },
+    }
+}
+
+priv fn ward_step(m: Ward, w: WardState, a: WardAct) -> Option<WardState> {
+    let n = w.clone()
+    match a {
+        .Send => {
+            if w.left == 0 || w.sender.is_some() { return .None }
+            n.left = w.left - 1
+            n.line = w.line + 1
+            n.sender = .Some(.Asks)
+        },
+        .SenderRings => {
+            let .Some(at) = w.sender else { return .None }
+            n.sender = pull(m, mut n, at)
+        },
+        .Step { hand } => {
+            let next: Hand = match w.hands[hand] {
+                .Looks => if w.line > 0 { n.line = w.line - 1; .Busy } else { .LiesDown },
+                .LiesDown => {
+                    n.resting = w.resting + 1
+                    if m.mutant == .NoSecondLook { .Rests } else { .LooksAgain }
+                },
+                .LooksAgain => if w.line > 0 {
+                    n.line = w.line - 1
+                    n.resting = w.resting - 1
+                    .Busy
+                } else { .Rests },
+                .Rests => {
+                    if w.rope == 0 { return .None }
+                    n.rope = w.rope - 1
+                    n.resting = w.resting - 1
+                    .Woken
+                },
+                .Woken => if m.mutant == .ClearsLate {
+                    if w.line > 0 { n.line = w.line - 1; .Took } else { .Up }
+                } else {
+                    n.rung = false
+                    .Up
+                },
+                .Up => if m.mutant == .ClearsLate {
+                    n.rung = false
+                    .LiesDown
+                } else if w.line > 0 {
+                    n.line = w.line - 1
+                    .Took
+                } else { .Looks },
+                .Took => {
+                    if m.mutant == .ClearsLate { n.rung = false }
+                    if w.line > 0 && m.mutant != .CallsNobody { .Rings { step: .Asks, then: true } } else { .Busy }
+                },
+                .Rings { step, then } => match pull(m, mut n, step) { .Some(s) => .Rings { step: s, then }, .None => .Busy },
+                .Busy => .Looks,
+            }
+            n.hands[hand] = next
+        },
+        .Idle => { if w.left > 0 || w.line > 0 || w.hands[0] != .Rests || w.hands[1] != .Rests { return .None } },
+    }
+    .Some(move n)
+}
+
+impl verify.Model<WardState, WardAct> for Ward {
+    fn init(m: Self, mut out: Vec<WardState>) { out.push(WardState { left: m.items }) }
+
+    fn actions(m: Self, w: WardState, mut out: Vec<WardAct>) {
+        let every: Vec<WardAct> = [.Send, .SenderRings, .Step { hand: 0 }, .Step { hand: 1 }, .Idle]
+        for a in every { if ward_step(m, w, a).is_some() { out.push(a) } }
+    }
+
+    fn step(m: Self, w: WardState, a: WardAct) -> Option<WardState> { ward_step(m, w, a) }
+
+    fn check(_m: Self, w: WardState, mut broken: Vec<verify.FailureId>) {
+        let still = true
+        for h in w.hands { if h != .Rests && h != .Busy { still = false } }
+        let sleeps = w.hands[0] == .Rests || w.hands[1] == .Rests
+        // Nobody is about to do anything, a handler may never end, and somebody could do the work.
+        if w.line > 0 && w.sender.is_none() && w.rope == 0 && still && sleeps {
+            broken.push(verify.FailureId.invariant("asleep", .Custom("work waits beside a sleeping worker")))
+        }
+        if w.rope > 1 { broken.push(verify.FailureId.invariant("rope", .Custom("rung twice"))) }
+    }
+}
+
+impl verify.Named<WardAct> for Ward {
+    fn action_name(_m: Self, a: WardAct) -> str {
+        match a { .Send => "send", .SenderRings => "sender rings", .Step { hand } => "worker $hand", .Idle => "idle" }
+    }
+}
+
+priv fn ward(mutant: BellMutant) -> verify.Proof<WardAct> {
+    verify.spec<Ward, WardState, WardAct>(Ward { items: 4, mutant }).try_explore(.{ name: "bell", max_states: .Some(400_000), deadlock: true }).verdict
+}
+
+test "model: no work waits beside a sleeping worker" { ward(.None).assert_proved() }
+
+test "model: the bell needs each of its rules" {
+    verify.breaks("no second look", ward(.NoSecondLook), op: .Some("asleep")).assert_caught()
+    verify.breaks("clears late", ward(.ClearsLate), op: .Some("asleep")).assert_caught()
+    verify.breaks("calls nobody", ward(.CallsNobody), op: .Some("asleep")).assert_caught()
+    verify.breaks("rings twice", ward(.RingsTwice), op: .Some("rope")).assert_caught()
+}
+
+priv fn echo(p: leikari.Pool<bool, u64>, heard: std.sync.Channel<u64>) needs { std.sys.Clock } {
+    p.work({ (_a: u64) -> bool => true }, { (_a: u64, mut _s: bool, move m: u64) -> leikari.Step =>
+        let _ = heard.try_send(m)
+        leikari.Step.Continue
+    })
+}
+
+@timeout(ms: 60000)
+test "on real threads: a message wakes a resting worker at once, and not only when it looks up" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = leikari.Pool.new<bool, u64>(4, 0, 4, .{})
+        let heard = std.sync.Channel.new<u64>(1)
+        scope {
+            let w1 = fork { echo(p, heard) }
+            let w2 = fork { echo(p, heard) }
+            let w3 = fork { echo(p, heard) }
+            let from = std.sync.wait_clock_ns()
+            for i in 0u64..1000 {
+                assert p.try_send(i % 4, i) is .Ok(_)
+                assert (heard.recv() ?? 9999) == i
+            }
+            let took = std.sync.wait_clock_ns() - from
+            p.close()
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+            std.tasks.Task.join_ok(move w3)
+            // Three workers that only look every 5 ms would take about 1.5 s.
+            assert took < 600_000_000
+        }
+        std.sync.Channel.release(move heard)
+        let _ = leikari.Pool.finish(move p)
+    }
+}
