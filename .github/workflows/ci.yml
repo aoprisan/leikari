@@ -42,6 +42,9 @@ jobs:
         run: for i in 1 2 3; do blood test -k "on real threads"; done
       - name: Run the example
         run: blood run leikari_examples.device.main
+      - name: Pour the sandpile, which fails if a message is lost
+        run: blood run --release leikari_examples.sandpile.main -- 39 | tail -n 3
+        shell: bash
       - name: The tutorial says what the programs do
         run: python3 docs/check.py
 

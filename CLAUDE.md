@@ -49,6 +49,7 @@ Typed mailboxes, request/reply, restart policies and supervision. An actor is on
 - Trait methods cannot carry a caller's effects, so handlers are inline closures, not an `Actor` trait.
 - `for_n_unordered`, `par_for` and friends run at most 64 tasks at once. Tasks that wait for each other need a `fork` each.
 - Generic functions are only fully checked where they are used with concrete types: `blood test` can refuse what `blood check` passes.
+- A `fork` inside a `for` loop uses up a closure parameter of the same function, and only `blood build` or `test` says so (`UseUninit`): `fn f(w: || -> ()) .. { scope { for _ in 0..2 { v.push_linear(fork { 1 }) }; w(); .. } }`. One `fork` without a loop is fine. `examples/sandpile.blood` paints from a task of its own instead.
 - `for x in move xs` over an array literal only lends `x`, so a linear element cannot be consumed (`view_escapes`). Declare it as a `Vec`: `let xs: Vec<std.sync.Channel<M>> = [..]`.
 
 ## Syntax that is easy to get wrong

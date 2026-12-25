@@ -31,6 +31,10 @@ seeds count="200":
 example:
     blood run leikari_examples.device.main
 
+# Thousands of actors push sand around: `just sandpile [SIDE] [lossy]`
+sandpile *args:
+    blood run --release leikari_examples.sandpile.main -- {{args}}
+
 # One thread per actor against the pool (about half a minute)
 bench:
     blood run --release leikari_examples.bench.main

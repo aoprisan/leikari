@@ -1,6 +1,6 @@
 Package {
     name: "leikari_examples"
     entry: "leikari_examples.device.main"
-    caps: [.Clock, .Env, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Process, .Random, .Scheduler, .Stdio]
     deps: [Dep { name: "leikari", source: .Path { path: ".." }, caps: [.Clock, .Random, .Scheduler] }]
 }

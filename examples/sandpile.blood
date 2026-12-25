@@ -1,0 +1,260 @@
+/// A sandpile in which every cell is an actor.
+///
+/// A cell with four grains or more topples: one grain in four goes to each neighbour. Pour sand on
+/// the middle and thousands of actors on four threads push sand around until all is quiet.
+///
+/// The order in which the cells topple makes no difference to the final picture. So whatever the
+/// threads do, it must be the one that a plain loop draws, and a single lost message would show.
+///
+/// Mailboxes are bounded, and here they are full all the time. A cell keeps what a neighbour had no
+/// room for, and tries again a little later. `lossy` shows what happens if it forgets it instead.
+///
+///     blood run --release leikari_examples.sandpile.main -- [SIDE] [lossy]
+namespace leikari_examples.sandpile
+
+const MS: u64 = 1000000
+const WORKERS: u64 = 4
+
+@derive(Copy)
+enum Msg { Sand { grains: u64 }, Again }
+
+@derive(Copy)
+struct Cell {
+    sand: u64 = 0,
+    /// What each neighbour still has to get.
+    owed: [u64; 4] = [0, 0, 0, 0],
+    /// An `Again` is on its way.
+    waiting: bool = false,
+}
+
+/// What the actors share with the rest of the program.
+struct Table {
+    side: u64,
+    /// How much sand each cell has, for the picture. Only the cell itself writes it.
+    seen: Vec<std.sync.Atomic<u64>>,
+    /// Messages sent and not handled yet, timers included. At 0 nothing moves any more.
+    moving: std.sync.Atomic<u64>,
+    handled: std.sync.Atomic<u64>,
+    refused: std.sync.Atomic<u64>,
+}
+
+fn Table.new(side: u64) -> Table {
+    let seen = Vec.new_linear<std.sync.Atomic<u64>>()
+    for _ in 0..side * side { seen.push_linear(std.sync.Atomic.new(0u64)) }
+    Table { side, seen: move seen, moving: std.sync.Atomic.new(0u64), handled: std.sync.Atomic.new(0u64), refused: std.sync.Atomic.new(0u64) }
+}
+
+/// What happened, once it is over.
+@derive(Copy)
+struct Tally { messages: u64, refused: u64 }
+
+fn Table.finish(move t: Table) -> Tally {
+    let Table { seen, moving, handled, refused, .. } = move t
+    for a in move seen { let _ = std.sync.Atomic.into_inner(move a) }
+    let _ = std.sync.Atomic.into_inner(move moving)
+    Tally { messages: std.sync.Atomic.into_inner(move handled), refused: std.sync.Atomic.into_inner(move refused) }
+}
+
+fn read(a: std.sync.Atomic<u64>) -> u64 { a.load(.Relaxed) }
+
+fn write(a: std.sync.Atomic<u64>, n: u64) { a.store(n, .Relaxed) }
+
+/// The sand as it lies. While it moves, the cells are from slightly different moments.
+fn Table.picture(t: Table) -> Vec<u64> {
+    let seen = t.seen.view_linear()
+    let out: Vec<u64> = []
+    for at in 0..t.side * t.side { out.push(read(seen[at])) }
+    out
+}
+
+/// The cell to the left, to the right, above or below. Sand that goes over the edge is gone.
+fn neighbour(side: u64, at: u64, way: u64) -> Option<u64> {
+    let x = at % side
+    let y = at / side
+    if way == 0 { return if x > 0 { .Some(at - 1) } else { .None } }
+    if way == 1 { return if x + 1 < side { .Some(at + 1) } else { .None } }
+    if way == 2 { return if y > 0 { .Some(at - side) } else { .None } }
+    if y + 1 < side { .Some(at + side) } else { .None }
+}
+
+/// The handler of every cell.
+fn topple(pool: leikari.Pool<Cell, Msg>, t: Table, at: u64, mut c: Cell, m: Msg, lossy: bool) {
+    match m {
+        .Sand { grains } => { c.sand += grains },
+        .Again => { c.waiting = false },
+    }
+    let share = c.sand / 4
+    c.sand = c.sand % 4
+    let kept = false
+    for way in 0u64..4 {
+        let grains = c.owed[way] + share
+        c.owed[way] = 0
+        if grains == 0 { continue }
+        let .Some(to) = neighbour(t.side, at, way) else { continue }
+        // Counted before it is sent, or the count could reach 0 with sand on its way.
+        let _ = t.moving.fetch_add(1, .SeqCst)
+        // Never `send` here: it waits, and four cells that wait for each other would stop the pool.
+        if pool.try_send(to, .Sand { grains }) is .Ok(_) { continue }
+        let _ = t.moving.fetch_sub(1, .SeqCst)
+        let _ = t.refused.fetch_add(1, .Relaxed)
+        if lossy { continue }
+        c.owed[way] = grains
+        kept = true
+    }
+    if kept && !c.waiting {
+        c.waiting = true
+        let _ = t.moving.fetch_add(1, .SeqCst)
+        pool.send_after(at, MS, .Again)
+    }
+    let seen = t.seen.view_linear()
+    write(seen[at], c.sand)
+    let _ = t.handled.fetch_add(1, .Relaxed)
+    let _ = t.moving.fetch_sub(1, .SeqCst)
+}
+
+/// Pours `grains` on the middle of an empty table, `spoon` at a time with a `pause` in between, and
+/// returns when nothing moves any more.
+fn pour(t: Table, grains: u64, spoon: u64, pause: u64, lossy: bool) needs { std.tasks.Tasks, std.sys.Clock } {
+    let pool = leikari.Pool.new<Cell, Msg>(t.side * t.side, 4, 16, .{ max_restarts: 0 })
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WORKERS {
+            workers.push_linear(fork {
+                pool.work({ (_at: u64) -> Cell => Cell {} }, { (at: u64, mut c: Cell, move m: Msg) -> leikari.Step =>
+                    topple(pool, t, at, mut c, m, lossy)
+                    leikari.Step.Continue
+                })
+            })
+        }
+        let left = grains
+        while left > 0 {
+            let some = std.num.min(left, spoon)
+            left -= some
+            let _ = t.moving.fetch_add(1, .SeqCst)
+            // Not in a handler, so it may wait for room.
+            let _ = pool.send(t.side * t.side / 2, .Sand { grains: some })
+            if pause > 0 { std.sys.Clock.sleep(std.time.nanos(pause)) }
+        }
+        while t.moving.load(.SeqCst) > 0 { std.sys.Clock.sleep(std.time.nanos(MS)) }
+        pool.close()
+        for w in move workers { std.tasks.Task.join_ok(move w) }
+    }
+    let _ = leikari.Pool.finish(move pool)
+}
+
+/// The same without actors: one cell after the other until none topples.
+fn plain_loop(side: u64, grains: u64) -> Vec<u64> {
+    let sand: Vec<u64> = [0 for _ in 0..side * side]
+    sand[side * side / 2] = grains
+    loop {
+        let moved = false
+        for at in 0..sand.len() {
+            let share = sand[at] / 4
+            if share == 0 { continue }
+            moved = true
+            sand[at] = sand[at] % 4
+            for way in 0u64..4 { if neighbour(side, at, way) is .Some(to) { sand[to] += share } }
+        }
+        if !moved { return sand }
+        continue()
+    }
+}
+
+/// Just enough for the heap to reach the edge of the table.
+fn heap_for(side: u64) -> u64 { side * side * 157 / 100 }
+
+fn total(sand: Vec<u64>) -> u64 {
+    let n: u64 = 0
+    for s in sand { n += s }
+    n
+}
+
+/// Two cells per character, one above the other, in the 256 colours that most terminals have.
+fn paint(side: u64, sand: Vec<u64>) -> str {
+    let colours: [str; 4] = ["233", "24", "73", "215"]
+    let out: str = ""
+    let y: u64 = 0
+    while y < side {
+        for x in 0..side {
+            let top = colours[sand[y * side + x] % 4].clone()
+            let below = if y + 1 < side { colours[sand[(y + 1) * side + x] % 4].clone() } else { "233" }
+            out.push("\x1b[38;5;${top};48;5;${below}m▀")
+        }
+        out.push("\x1b[0m\x1b[K\n")
+        y += 2
+    }
+    out
+}
+
+/// Shows the table again and again until `done`.
+fn watch(t: Table, done: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Stdio } {
+    while !done.load(.SeqCst) {
+        say("\x1b[H${paint(t.side, t.picture())}${t.side * t.side} actors on $WORKERS threads, ${t.moving.load(.Relaxed)} messages on their way\x1b[K\n")
+        std.sys.Clock.sleep(std.time.nanos(60 * MS))
+    }
+}
+
+fn say(text: str) needs { std.sys.Stdio } {
+    // A closed terminal is no reason to stop.
+    let _ = try std.sys.Stdio.write_out(text)
+}
+
+/// The largest table that fits the terminal, up to 101 by 101, which makes 10201 actors.
+fn fitting() -> u64 needs { std.sys.Process } {
+    let ask = std.sys.argv_command(["sh", "-c", "stty size </dev/tty 2>/dev/null || echo 24 80"])
+    ask.stdout = .Capture
+    let size = try { std.sys.Process.run(ask)?.stdout } catch { std.sys.IoError { .. } => "24 80", std.sys.Nonzero { .. } => "24 80" }
+    side_for(size)
+}
+
+/// From "ROWS COLUMNS".
+fn side_for(size: str) -> u64 {
+    let parts = size.trim().split(" ")
+    if parts.len() != 2 { return 41 }
+    let rows = number(parts[0]) ?? 24
+    let columns = number(parts[1]) ?? 80
+    let side = std.num.clamp(std.num.min(columns, 2 * std.num.max(rows, 8) - 8), 9, 101)
+    // Odd, so that there is a cell in the middle.
+    if side % 2 == 1 { side } else { side - 1 }
+}
+
+fn number(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let side: Option<u64> = .None
+    let lossy = false
+    for a in std.os.args() {
+        if a == "lossy" { lossy = true; continue }
+        side = number(a)
+        let n = side ?? 0
+        if n < 3 || n > 301 || n % 2 == 0 {
+            say("usage: sandpile [SIDE] [lossy], with an odd SIDE from 3 to 301\n")
+            return 2
+        }
+    }
+    let side = side ?? fitting()
+    let grains = heap_for(side)
+    provide { std.tasks.PoolTasks } {
+        let t = Table.new(side)
+        let from = std.sys.Clock.now()
+        say("\x1b[2J")
+        let done = std.sync.Atomic.new(false)
+        scope {
+            let painter = fork { watch(t, done) }
+            pour(t, grains, grains / 100 + 1, 60 * MS, lossy)
+            done.store(true, .SeqCst)
+            std.tasks.Task.join_ok(move painter)
+        }
+        let _ = std.sync.Atomic.into_inner(move done)
+        let took = (std.sys.Clock.now() - from) / MS
+        let sand = t.picture()
+        let same = sand == plain_loop(side, grains)
+        let tally = Table.finish(move t)
+        say("\x1b[H${paint(side, sand)}${side * side} actors on $WORKERS threads, ${tally.messages} messages in ${took / 1000} s\x1b[K\n")
+        say("${tally.refused} times a mailbox was full, ${total(sand)} of $grains grains are on the table\n")
+        say(if same { "the same picture as from a plain loop\n" } else { "NOT the picture that a plain loop draws\n" })
+        if same || lossy { 0 } else { 1 }
+    }
+}
