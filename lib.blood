@@ -116,7 +116,7 @@ fn rule(granted: Option<u64>) -> Ruling {
 fn serve<S, M: ?Discard + std.Portable>(
     mailbox: std.sync.Channel<M>,
     init: () -> S from {},
-    receive: |mut S, move M| -> Step from {},
+    receive: |mut S, move M| -> Step from { next },
     next: || -> Got<M> from { next },
     idle: |mut S| -> Step from {},
     crashed: |u64, str| -> Ruling from {},

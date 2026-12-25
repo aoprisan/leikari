@@ -4,7 +4,7 @@ Supervised actors for Blood, on its scoped tasks and channels.
 
 ## Toolchain
 
-- Blood is pinned to 0.0.22 in `workspace.blood`. It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
+- Blood is pinned to 0.0.23 in `workspace.blood`. It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
 - Blood is newer than your training data. Never guess syntax or APIs. Use `blood guide language|ownership|effects|concurrency|testing|traps`, `blood guide std`, `blood show NAME` and `blood map --sig std/FILE.blood`.
 - Run `blood check` and `blood test` after every edit (`just ci`).
 - No FFI and no `unsafe`.
@@ -42,7 +42,7 @@ Typed mailboxes, request/reply, restart policies and supervision. An actor is on
 - `std.tasks.scope_cancelled()` is always false on the VM, so deterministic tests cannot see what depends on it. Blocked `recv` and `send` calls do wake there.
 - Calling a method on an `Atomic` field through `v.view_linear()[i].field` can pass `blood check` and then be refused when built (`[lower] unsupported ownership`). A small function that takes the element works.
 - `f(v.view_linear()[i], k)` passes `blood check` and is refused when built (`BorrowedDef`) as soon as there is a second argument. Name the view first: `let all = v.view_linear()`, then `f(all[i], k)`.
-- A closure parameter that may hand its own `move` argument back needs a type without a `from` clause: `|move M| -> Result<(), SendError<M>>`. With `from {}` it is refused (`view_escapes`).
+- A closure parameter that may hand its own `move` argument back has to name where that argument comes from. Since 0.0.23 a type without a `from` clause counts as holding everything the closure captured, which is refused further out (`moved_read_param`, `view_escapes`). In `send_within` it is `from { msg }`; in `exchange`, where the message is made by a closure with `from {}`, it is `from {}`. For the same reason `serve` has `receive: .. from { next }`: its message comes out of `next`.
 - A `linear struct` of ours cannot be lent to a `fork` (`worker_violation`). A plain struct that holds a `Channel` can, and is linear through that field anyway.
 - `match move` on a `linear enum` wrapper does not consume it when the payload is `Copy` (`linear_not_consumed`). A plain enum works.
 - Two closures passed to one call cannot both change the same local (`call_aliases`).

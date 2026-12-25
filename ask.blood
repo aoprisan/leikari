@@ -36,7 +36,7 @@ pub fn ask<M: ?Discard + std.Portable, R: std.Portable>(
 fn exchange<M: ?Discard + std.Portable, R: std.Portable>(
     timeout_ns: u64,
     make: |move std.sync.Sink<R>| -> M from {},
-    attempt: |move M| -> Result<(), std.sync.SendError<M>>,
+    attempt: |move M| -> Result<(), std.sync.SendError<M>> from {},
 ) -> Result<R, AskError<M>> {
     let started = std.sync.wait_clock_ns()
     let reply = std.sync.Channel.new<R>(1)
@@ -60,7 +60,7 @@ priv fn send_within<M: ?Discard + std.Portable>(
     move msg: M,
     started: u64,
     timeout_ns: u64,
-    attempt: |move M| -> Result<(), std.sync.SendError<M>>,
+    attempt: |move M| -> Result<(), std.sync.SendError<M>> from { msg },
 ) -> Result<(), std.sync.SendError<M>> {
     // Nothing is ever sent here. Waiting on it is a pause that also ends when the scope is cancelled.
     let pause = std.sync.Channel.new<bool>(1)
