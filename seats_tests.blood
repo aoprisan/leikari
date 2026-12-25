@@ -1,0 +1,275 @@
+namespace leikari.seats_tests
+
+const MS: u64 = 1000000
+
+// ---- who runs next, step by step ----
+// A model of the protocol in `seats.blood`, not of its code. Two workers and three actors.
+
+@derive(Copy, Eq)
+enum Mutant {
+    None,
+    /// The actor that is pushed out of a seat is not put in line.
+    ForgetsTheOther,
+    /// A worker with nothing to do does not look at the other's seat.
+    LooksOnlyAtItsOwn,
+    /// Looking at a seat and emptying it are two steps.
+    TwoSteps,
+}
+
+@derive(Copy, Eq, Hash)
+enum Act {
+    /// The handler that worker `i` runs sends to actor `a`.
+    Send(u64, u64),
+    /// The handler comes to its end, or never does.
+    Return(u64), Hang(u64),
+    TakeLine(u64),
+    /// Worker `i` looks at seat `j`. In the real protocol that empties it.
+    TakeSeat(u64, u64), Empty(u64),
+}
+
+@derive(Copy, Eq, Hash)
+enum Phase { Free, Looking(u64, u64), Running(u64), Hung(u64) }
+
+@derive(Eq, Hash)
+struct World {
+    sends_left: u64,
+    /// The actor stands in line, sits in a seat, or runs.
+    in_line: Vec<bool>,
+    line: Vec<u64>,
+    /// The actor's number plus one, or 0.
+    seats: Vec<u64>,
+    workers: Vec<Phase>,
+}
+
+@derive(Copy)
+struct RunNext { mutant: Mutant }
+
+fn runs(p: Phase, a: u64) -> bool { match p { .Running(b) | .Hung(b) => a == b, _ => false } }
+
+fn may_take(m: RunNext, w: World, i: u64, j: u64) -> bool {
+    w.workers[i] == .Free && w.seats[j] > 0 && (i == j || m.mutant != .LooksOnlyAtItsOwn)
+}
+
+impl verify.Model<World, Act> for RunNext {
+    fn init(_m: Self, mut out: Vec<World>) {
+        out.push(World {
+            sends_left: 4, in_line: [true, true, false], line: [0, 1], seats: [0, 0],
+            workers: [Phase.Free, Phase.Free],
+        })
+    }
+    fn actions(_m: Self, _w: World, mut out: Vec<Act>) {
+        for i in 0u64..2 {
+            for a in 0u64..3 { out.push(.Send(i, a)) }
+            for j in 0u64..2 { out.push(.TakeSeat(i, j)) }
+            out.push(.Return(i))
+            out.push(.Hang(i))
+            out.push(.TakeLine(i))
+            out.push(.Empty(i))
+        }
+    }
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        let next = w.clone()
+        match a {
+            .Send(i, to) => {
+                if !(w.workers[i] is .Running(_)) || w.sends_left == 0 { return .None }
+                next.sends_left = w.sends_left - 1
+                if !w.in_line[to] {
+                    next.in_line[to] = true
+                    if w.seats[i] > 0 && m.mutant != .ForgetsTheOther { next.line.push(w.seats[i] - 1) }
+                    next.seats[i] = to + 1
+                }
+            },
+            .Return(i) => {
+                let .Running(actor) = w.workers[i] else { return .None }
+                next.in_line[actor] = false
+                next.workers[i] = .Free
+            },
+            .Hang(i) => {
+                let .Running(actor) = w.workers[i] else { return .None }
+                next.workers[i] = .Hung(actor)
+            },
+            .TakeLine(i) => {
+                if w.workers[i] != .Free || w.line.is_empty() { return .None }
+                next.workers[i] = .Running(w.line[0])
+                next.line = w.line.slice(1, w.line.len())
+            },
+            .TakeSeat(i, j) => {
+                if !may_take(m, w, i, j) { return .None }
+                if m.mutant == .TwoSteps { next.workers[i] = .Looking(w.seats[j] - 1, j) } else {
+                    next.workers[i] = .Running(w.seats[j] - 1)
+                    next.seats[j] = 0
+                }
+            },
+            .Empty(i) => {
+                let .Looking(actor, j) = w.workers[i] else { return .None }
+                next.workers[i] = .Running(actor)
+                next.seats[j] = 0
+            },
+        }
+        .Some(next)
+    }
+    fn check(m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        for a in 0u64..3 {
+            if runs(w.workers[0], a) && runs(w.workers[1], a) {
+                broken.push(verify.FailureId.invariant("run", .Custom("two workers on one actor")))
+            }
+            let known = runs(w.workers[0], a) || runs(w.workers[1], a) || w.line.contains(a) || w.seats.contains(a + 1)
+            let looked_at = w.workers[0] is .Looking(_, _) || w.workers[1] is .Looking(_, _)
+            if w.in_line[a] && !known && !looked_at { broken.push(verify.FailureId.invariant("wake", .Custom("an actor is lost"))) }
+        }
+        // A free worker can always get at an actor that waits.
+        for i in 0u64..2 {
+            let waits = w.seats[0] + w.seats[1] > 0
+            if w.workers[i] == .Free && waits && w.line.is_empty() && w.workers[1 - i] is .Hung(_) && !may_take(m, w, i, 0) && !may_take(m, w, i, 1) {
+                broken.push(verify.FailureId.invariant("wake", .Custom("stuck behind a slow handler")))
+            }
+        }
+    }
+}
+
+impl verify.Named<Act> for RunNext {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Send(i, to) => "send $i to $to", .Return(i) => "return $i", .Hang(i) => "hang $i",
+            .TakeLine(i) => "take line $i", .TakeSeat(i, j) => "take seat $i from $j", .Empty(i) => "empty $i",
+        }
+    }
+}
+
+fn explore(mutant: Mutant) -> verify.Proof<Act> {
+    verify.spec<RunNext, World, Act>(RunNext { mutant }).try_explore(.{ name: "run next" }).verdict
+}
+
+test "model: no actor is lost, run twice at once, or stuck behind a slow handler" {
+    explore(.None).assert_proved()
+}
+
+test "model: broken seats are caught for the right reason" {
+    verify.assert_all_break([
+        verify.breaks("forgets the other", explore(.ForgetsTheOther),
+            op: .Some("wake"), kind: .Some(.Custom("an actor is lost"))),
+        verify.breaks("looks only at its own", explore(.LooksOnlyAtItsOwn),
+            op: .Some("wake"), kind: .Some(.Custom("stuck behind a slow handler"))),
+        verify.breaks("two steps", explore(.TwoSteps),
+            op: .Some("run"), kind: .Some(.Custom("two workers on one actor"))),
+    ])
+}
+
+// ---- the pool itself ----
+
+fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ms * MS)) }
+
+/// Actor 0 sends to actor 1 and is then busy for 60 ms. Actor 2 always has more to do, for as long as
+/// `busy` says. Reports `(actor, ms)` when a handler starts.
+fn slow_sender(p: leikari.Pool<bool, u64>, log: std.sync.Channel<(u64, u64)>) needs { std.sys.Clock } {
+    p.work({ (_a: u64) -> bool => true }, { (a: u64, mut _s: bool, move left: u64) -> leikari.Step =>
+        let _ = log.send((a, std.sys.Clock.now() / MS))
+        if a == 0 { let _ = p.try_send(1, 0); nap(60) }
+        if a == 2 && left > 0 { nap(1); let _ = p.try_send(2, left - 1) }
+        leikari.Step.Continue
+    })
+}
+
+fn started(busy: u64) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let p = leikari.Pool.new<bool, u64>(3, 0, 1, .{})
+    let log = std.sync.Channel.new<(u64, u64)>(0)
+    scope {
+        let w1 = fork { slow_sender(p, log) }
+        let w2 = fork { slow_sender(p, log) }
+        if busy > 0 { let _ = p.try_send(2, busy) }
+        let _ = p.try_send(0, 0)
+        nap(200)
+        p.close()
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+    }
+    for r in leikari.Pool.finish(move p) { assert r.exit == .Closed { restarts: 0 } && r.left.is_empty() }
+    let seen = std.sync.Channel.into_vec(move log)
+    let from: u64 = 0
+    let at: u64 = 0
+    for x in seen { if x.0 == 0 { from = x.1 }; if x.0 == 1 { at = x.1 } }
+    at - from
+}
+
+@tag("vm")
+test "an idle worker takes over what waits behind a slow handler" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert started(0) <= 6 }
+}
+
+@tag("vm")
+test "so does a worker that never runs out of work" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert started(150) <= 40 }
+}
+
+@tag("vm")
+test "two actors that keep sending to each other do not hold up a third" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let turns = std.sync.Atomic.new(0u64)
+        let third = std.sync.Atomic.new(0u64)
+        let p = leikari.Pool.new<bool, u64>(3, 0, 4, .{})
+        assert p.try_send(0, 500) is .Ok(_)
+        assert p.try_send(2, 0) is .Ok(_)
+        p.work({ (_a: u64) -> bool => true }, { (a: u64, mut _s: bool, move left: u64) -> leikari.Step =>
+            let n = turns.fetch_add(1, .SeqCst)
+            if a == 2 { third.store(n, .SeqCst) } else if left > 0 { let _ = p.try_send(1 - a, left - 1) } else { p.close() }
+            leikari.Step.Continue
+        })
+        let _ = leikari.Pool.finish(move p)
+        assert turns.load(.SeqCst) == 502
+        assert third.load(.SeqCst) <= 32
+    }
+}
+
+/// Every actor sends to the next three, so that seats are taken all the time.
+fn spread(p: leikari.Pool<bool, u64>, n: u64, handled: std.sync.Atomic<u64>) needs { std.sys.Clock } {
+    p.work({ (_a: u64) -> bool => true }, { (a: u64, mut _s: bool, move left: u64) -> leikari.Step =>
+        if left > 0 { for k in 1u64..4 { assert p.try_send((a + k) % n, left - 1) is .Ok(_) } }
+        let _ = handled.fetch_add(1, .SeqCst)
+        leikari.Step.Continue
+    })
+}
+
+@tag("vm")
+test "a handler that sends to several actors reaches them all" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = leikari.Pool.new<bool, u64>(7, 0, 2, .{})
+        let handled = std.sync.Atomic.new(0u64)
+        scope {
+            let w1 = fork { spread(p, 7, handled) }
+            let w2 = fork { spread(p, 7, handled) }
+            assert p.try_send(0, 4) is .Ok(_)
+            nap(50)
+            p.close()
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+        }
+        for r in leikari.Pool.finish(move p) { assert r.left.is_empty() }
+        // 1 + 3 + 9 + 27 + 81
+        assert handled.load(.SeqCst) == 121
+    }
+}
+
+@timeout(ms: 60000)
+test "on real threads: more workers than seats pass every message on" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let p = leikari.Pool.new<bool, u64>(50, 0, 4, .{})
+        let handled = std.sync.Atomic.new(0u64)
+        let want: u64 = 88573
+        scope {
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..20 { workers.push_linear(fork { spread(p, 50, handled) }) }
+            // 1 + 3 + ... + 3^10
+            assert p.try_send(0, 10) is .Ok(_)
+            let from = std.sync.wait_clock_ns()
+            while handled.load(.SeqCst) < want && std.sync.wait_clock_ns() - from < 30000 * MS { nap(1) }
+            p.close()
+            for w in move workers { std.tasks.Task.join_ok(move w) }
+        }
+        for r in leikari.Pool.finish(move p) { assert r.exit == .Closed { restarts: 0 } && r.left.is_empty() }
+        assert handled.load(.SeqCst) == want
+    }
+}

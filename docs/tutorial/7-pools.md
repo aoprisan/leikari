@@ -68,7 +68,9 @@ handled or returned: 3001 of 3001
 | A handler that blocks | Holds up itself only | **Holds a worker.** As many of them as workers stop the whole pool |
 | Timers | `run_timed` | `Pool.send_after`, up to about 5 ms late |
 
-A pool is for many actors, not for speed. The README has the numbers.
+A pool is for many actors, and for actors that mostly send to each other. The README has the numbers.
+
+An actor that a handler sends to runs next on the same worker, once the handler is done. If a handler has much to do, let it send last.
 
 > Never call `Pool.send` or `Pool.ask` from a handler of the same pool: the workers could all be waiting for each other. Use `Pool.try_send`.
 

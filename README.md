@@ -17,6 +17,7 @@ The name: Icelandic for "actor" or "player".
 - **A group child reacts to a restart or shutdown within about 5 ms** while it waits, and not before its handler returns while it works.
 - **Timers in a `Pool` can be about 5 ms late**, and later while all workers are busy. They are never early.
 - **A blocked handler in a `Pool` holds a worker.** Enough of them stop the pool.
+- **An actor in a `Pool` can start about 5 ms late** if the handler that sent to it goes on working. Send last.
 
 ## Learn it
 
@@ -92,27 +93,27 @@ device: Exit.Shutdown { restarts: 3 }, with 1 poll not fired
 
 | load | actors | one thread each | pool of 4 workers |
 |---|---:|---:|---:|
-| backlog | 1 | 59 | 137 |
-| backlog | 8 | 21 | 38 |
-| backlog | 64 | 20 | 38 |
-| backlog | 200 | 24 | 39 |
-| backlog | 10000 | does not fit | 65 |
-| spread | 1 | 83 | 632 |
-| spread | 8 | 7432 | 5877 |
-| spread | 64 | 8825 | 6762 |
-| spread | 200 | 7085 | 5462 |
-| spread | 10000 | does not fit | 5442 |
-| ring | 2 | 653 | 4894 |
-| ring | 8 | 15095 | 2396 |
-| ring | 64 | 17143 | 2511 |
-| ring | 200 | 17126 | 2479 |
-| ring | 10000 | does not fit | 3699 |
+| backlog | 1 | 56 | 133 |
+| backlog | 8 | 22 | 49 |
+| backlog | 64 | 17 | 46 |
+| backlog | 200 | 24 | 50 |
+| backlog | 10000 | does not fit | 66 |
+| spread | 1 | 93 | 771 |
+| spread | 8 | 8102 | 7280 |
+| spread | 64 | 8174 | 6910 |
+| spread | 200 | 7493 | 6563 |
+| spread | 10000 | does not fit | 1295 |
+| ring | 2 | 860 | 338 |
+| ring | 8 | 15196 | 360 |
+| ring | 64 | 17524 | 478 |
+| ring | 200 | 17156 | 583 |
+| ring | 10000 | does not fit | 1020 |
 
 - **backlog**: everything is queued up front. The pool costs about twice as much per message (a little more with one actor).
 - **spread**: one sender, actors that keep falling asleep. Both spend their time waking threads. These numbers can differ by a factor of two from run to run.
-- **ring**: one message goes from actor to actor. The pool is about six times faster from 8 actors on, because no thread has to be woken for each hop. With 2 actors it is far slower.
+- **ring**: one message goes from actor to actor. The pool is about 30 times faster from 8 actors on: an actor that a handler sends to runs next on the same thread, so no other has to be woken.
 
-So the pool is for having many actors, not for speed. Use `run` for a few.
+So the pool is for many actors, and for actors that mostly send to each other. Use `run` for a few that are busy by themselves.
 
 ## Development
 
