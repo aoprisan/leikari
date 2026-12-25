@@ -1,0 +1,60 @@
+/// How the workers of a [[Pool]] that have nothing to do are woken. See docs/adr/0018-one-at-a-time.md.
+namespace leikari
+
+/// Wakes one resting worker at a time. Waking a thread costs far more than handling a message, and the
+/// first one awake may well do all there is. If not, it rings for the next.
+struct Bell {
+    /// Holds something while the bell rings. At most one, because of `rung`.
+    rope: std.sync.Channel<bool>,
+    /// Workers that rest or are about to.
+    resting: std.sync.Atomic<u64>,
+    /// Somebody rang, and no worker has come yet.
+    rung: std.sync.Atomic<bool>,
+}
+
+fn Bell.new() -> Bell {
+    Bell { rope: std.sync.Channel.new<bool>(1), resting: std.sync.Atomic.new(0u64), rung: std.sync.Atomic.new(false) }
+}
+
+/// Call this after putting work where the workers look for it.
+fn Bell.ring(b: Bell) {
+    // Pairs with the fence in `lie_down`: either this sees the worker resting, or it sees the work.
+    std.sync.fence(.SeqCst)
+    if b.resting.load(.SeqCst) == 0 || b.rung.swap(true, .SeqCst) { return }
+    let _ = b.rope.try_send(true)
+}
+
+/// Says that this worker is going to rest. It has to look for work once more, then call `rest`, or
+/// `get_up` if there was any.
+fn Bell.lie_down(b: Bell) {
+    let _ = b.resting.fetch_add(1, .SeqCst)
+    std.sync.fence(.SeqCst)
+}
+
+fn Bell.get_up(b: Bell) { let _ = b.resting.fetch_sub(1, .SeqCst) }
+
+/// Waits for the bell, at most `wait_ns`. The worker has to look for work afterwards in any case.
+fn Bell.rest(b: Bell, wait_ns: u64) -> Woken {
+    let heard = b.rope.recv_timeout(wait_ns)
+    b.get_up()
+    match heard {
+        .Ok(_) => {
+            // Before this worker looks for work: whatever comes later rings again.
+            b.rung.store(false, .SeqCst)
+            .Rung
+        },
+        .Err(why) => if why is .Closed { .Closed } else { .Quiet },
+    }
+}
+
+@derive(Copy)
+enum Woken { Rung, Quiet, Closed }
+
+fn Bell.close(b: Bell) { std.sync.Channel.close(b.rope) }
+
+fn Bell.release(move b: Bell) {
+    let Bell { rope, resting, rung } = move b
+    std.sync.Channel.release(move rope)
+    let _ = std.sync.Atomic.into_inner(move resting)
+    let _ = std.sync.Atomic.into_inner(move rung)
+}

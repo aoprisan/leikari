@@ -16,6 +16,6 @@
 
 **Rejected.** Letting workers spin before they sleep made one sender to many actors 2 to 6 times faster, and the ring nearly twice as slow. A fiber runtime: 0.0.22 has nothing to build it on.
 
-**Result.** 340 to 580 ns per hop for up to 200 actors. A backlog costs the same as before, and so does a single outside sender, whose time still goes into waking threads.
+**Result.** 340 to 580 ns per hop for up to 200 actors. A backlog costs the same as before, and so does a single outside sender, whose time still goes into waking threads. ADR 18 is about that one.
 
 **Checked by** a model of the protocol (not the code) with three broken variants, seed-swept tests of the three points above, and a stress test on real threads with more workers than seats.

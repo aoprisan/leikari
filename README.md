@@ -93,24 +93,24 @@ device: Exit.Shutdown { restarts: 3 }, with 1 poll not fired
 
 | load | actors | one thread each | pool of 4 workers |
 |---|---:|---:|---:|
-| backlog | 1 | 56 | 133 |
-| backlog | 8 | 22 | 49 |
-| backlog | 64 | 17 | 46 |
-| backlog | 200 | 24 | 50 |
-| backlog | 10000 | does not fit | 66 |
-| spread | 1 | 93 | 771 |
-| spread | 8 | 8102 | 7280 |
-| spread | 64 | 8174 | 6910 |
-| spread | 200 | 7493 | 6563 |
-| spread | 10000 | does not fit | 1295 |
-| ring | 2 | 860 | 338 |
-| ring | 8 | 15196 | 360 |
-| ring | 64 | 17524 | 478 |
-| ring | 200 | 17156 | 583 |
-| ring | 10000 | does not fit | 1020 |
+| backlog | 1 | 51 | 152 |
+| backlog | 8 | 21 | 52 |
+| backlog | 64 | 23 | 44 |
+| backlog | 200 | 25 | 48 |
+| backlog | 10000 | does not fit | 64 |
+| spread | 1 | 87 | 749 |
+| spread | 8 | 7725 | 1698 |
+| spread | 64 | 7526 | 2094 |
+| spread | 200 | 7444 | 3060 |
+| spread | 10000 | does not fit | 2082 |
+| ring | 2 | 519 | 329 |
+| ring | 8 | 13425 | 333 |
+| ring | 64 | 14174 | 389 |
+| ring | 200 | 14770 | 475 |
+| ring | 10000 | does not fit | 1016 |
 
 - **backlog**: everything is queued up front. The pool costs about twice as much per message (a little more with one actor).
-- **spread**: one sender, actors that keep falling asleep. Both spend their time waking threads. These numbers can differ by a factor of two from run to run.
+- **spread**: one sender, actors that keep falling asleep. Most of the time goes into waking threads. The pool wakes one worker at a time, which makes it about 2 to 4 times faster from 8 actors on. These numbers can differ by a factor of two from run to run.
 - **ring**: one message goes from actor to actor. The pool is about 30 times faster from 8 actors on: an actor that a handler sends to runs next on the same thread, so no other has to be woken.
 
 So the pool is for many actors, and for actors that mostly send to each other. Use `run` for a few that are busy by themselves.
