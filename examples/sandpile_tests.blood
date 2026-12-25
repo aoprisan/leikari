@@ -1,0 +1,56 @@
+/// The sandpile against a plain loop, and its picture.
+namespace leikari_examples.sandpile
+
+fn by_actors(side: u64, grains: u64, spoon: u64, lossy: bool) -> (Vec<u64>, Tally) needs { std.tasks.Tasks, std.sys.Clock } {
+    let t = Table.new(side)
+    pour(t, grains, spoon, 0, lossy)
+    let sand = t.picture()
+    (sand, Table.finish(move t))
+}
+
+test "four grains topple to the four neighbours, and at the edge they fall off" {
+    assert plain_loop(3, 4) == [0, 1, 0, 1, 0, 1, 0, 1, 0]
+    assert plain_loop(1, 9) == [1]
+    assert neighbour(3, 0, 0) == .None
+    assert neighbour(3, 0, 1) == .Some(1)
+    assert neighbour(3, 0, 2) == .None
+    assert neighbour(3, 0, 3) == .Some(3)
+    assert neighbour(3, 8, 1) == .None
+}
+
+@tag("vm")
+test "the actors draw the picture of the plain loop, whatever the order" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (sand, _) = by_actors(5, 40 + seed % 30, 7 + seed % 40, false)
+        assert sand == plain_loop(5, 40 + seed % 30)
+    }
+}
+
+@timeout(ms: 60000)
+test "on real threads: a thousand cells draw the picture of the plain loop" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        for spoon in [50u64, 5000] {
+            let (sand, tally) = by_actors(31, 1500, spoon, false)
+            assert sand == plain_loop(31, 1500)
+            // Or this would not show that nothing is lost when there is no room.
+            assert tally.refused > 0
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "on real threads: sand is lost when a full mailbox is ignored" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let (sand, _) = by_actors(31, 1500, 1500, true)
+        assert total(sand) < total(plain_loop(31, 1500))
+    }
+}
+
+test "the table fits the terminal" {
+    assert side_for("24 80\n") == 39
+    assert side_for("60 200") == 101
+    assert side_for("60 50") == 49
+    assert side_for("0 0") == 9
+    assert side_for("what?") == 41
+}

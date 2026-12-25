@@ -9,7 +9,7 @@ The name: Icelandic for "actor" or "player".
 ## Limits
 
 - **Traps are not supervised.** A trap (overflow, index out of bounds, a failed `assert`) aborts the whole process and skips `defer`. Supervision covers `Step.Crash` and scope cancellation, nothing else.
-- **`run` and `Group` use one OS thread per actor, and one more per nested group or pool.** Plan for dozens. Blood 0.0.22 allows 254 threads on a 4-CPU machine and gives each an 8 MiB stack. `Pool` runs many actors on few threads.
+- **`run` and `Group` use one OS thread per actor, and one more per nested group or pool.** Plan for dozens. Blood 0.0.23 allows 254 threads on a 4-CPU machine and gives each an 8 MiB stack. `Pool` runs many actors on few threads.
 - **A handler that never returns cannot be ended.** It is not restarted, and a shutdown waits for it. `Group.busy` shows it.
 - **The message that crashes an actor is gone.** It is not redelivered.
 - **A timed-out `ask` has an unknown outcome.** The actor may still act on it. Only `Full` and `Undelivered` mean that it never saw the request.
@@ -66,12 +66,26 @@ let unread = std.sync.Channel.into_vec(move mailbox)
 
 The caller owns mailboxes and timers and gets back whatever was not handled.
 
+## Try it: a sandpile of actors
+
+![Sand spreads from the middle and leaves a pattern](docs/sandpile.gif)
+
+```sh
+just sandpile          # as large as your terminal allows
+just sandpile 101      # 10201 actors, for a window of 101 columns and 54 rows
+just sandpile lossy    # what happens if a full mailbox is ignored
+```
+
+Every cell is an actor in a `Pool` on four threads. A cell with four grains or more topples and sends sand to its neighbours. The order in which they topple makes no difference to the final picture, so it must be the one that a plain loop draws, and a single lost message would show. The program checks that. Ours handled 18 million messages in 12 seconds for 10201 actors, and found a mailbox full 3.5 million times.
+
+The plain loop does this without any actors, of course. The point is that thousands of them agree with it. Nothing crashes here: for supervision, see the next example. The program is [`examples/sandpile.blood`](examples/sandpile.blood).
+
 ## Example: a device connection that reconnects
 
 [`examples/device.blood`](examples/device.blood) polls a pretend device on a timer. When the connection drops, only the device actor restarts, waits longer each time, and connects again.
 
 ```sh
-just setup     # install Blood 0.0.22
+just setup     # install Blood 0.0.23
 just example
 ```
 

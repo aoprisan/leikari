@@ -4,8 +4,8 @@ default: ci
 
 # Install the pinned compiler
 setup:
-    curl -fsSLo /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
-    sh /tmp/blood-install.sh --version 0.0.22
+    curl -fsSLo /tmp/blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
+    sh /tmp/blood-install.sh --version 0.0.23
 
 # Fetch the locked test dependency
 fetch:
@@ -30,6 +30,10 @@ seeds count="200":
 # The supervised device connection from the README
 example:
     blood run leikari_examples.device.main
+
+# Thousands of actors push sand around: `just sandpile [SIDE] [lossy]`
+sandpile *args:
+    blood run --release leikari_examples.sandpile.main -- {{args}}
 
 # One thread per actor against the pool (about half a minute)
 bench:
