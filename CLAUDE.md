@@ -4,7 +4,7 @@ Supervised actors for Blood, on its scoped tasks and channels.
 
 ## Toolchain
 
-- Blood is pinned to 0.0.22 in `workspace.blood`. It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
+- Blood is pinned to 0.0.23 in `workspace.blood`. It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
 - Blood is newer than your training data. Never guess syntax or APIs. Use `blood guide language|ownership|effects|concurrency|testing|traps`, `blood guide std`, `blood show NAME` and `blood map --sig std/FILE.blood`.
 - Run `blood check` and `blood test` after every edit (`just ci`).
 - No FFI and no `unsafe`.
@@ -33,11 +33,14 @@ Typed mailboxes, request/reply, restart policies and supervision. An actor is on
 - A timed-out `ask` has an unknown outcome. Never retry it inside the library.
 - Native tasks are OS threads. Aim for dozens of blocking actors, and say so in the README. `Pool` runs many actors on few threads.
 
-## Compiler findings (0.0.22)
+## Compiler findings (0.0.23)
+
+Those with a small example were retried on 0.0.23.
 
 - A nested pattern in one arm makes another arm's payload a view, so it cannot leave the function: `match move ch.recv_timeout(ns) { .Ok(v) => .Ok(move v), .Err(.Timeout) => .. }`. Bind it instead: `.Err(why) => if why is .Timeout ..`. (This is why `ask` once needed `R: std.Clone`.)
-- A `Mutex.with` block cannot move a generic value in or out (`block_expand`, `view_escapes`) and cannot use services. A channel of capacity 1 can hold such a value.
-- A `with` block written directly inside another `Mutex.with` is refused (`unsupported construct: malformed`), and only by `blood test`: `a.with { mut x => b.with { mut y => .. } }`. Put the inner one in a function that takes `mut x`.
+- A `Mutex.with` block could not move a generic value in or out on 0.0.22, nor use services. Moving one in works on 0.0.23 with `T: std.Portable + std.Storable`. The rest was not retried. A channel of capacity 1 can hold such a value.
+- A `with` block written directly inside another `Mutex.with` was refused by `blood test` in some places on 0.0.22 (`unsupported construct: malformed`). The plain form `a.with { mut x => b.with { mut y => .. } }` builds on both.
+- New in 0.0.23: a generic function that moves a message out of one closure and into another needs `M: std.Storable` besides `std.Portable`, or it is refused with `view_escapes` or `moved_read_param` (`serve`, `ask`). So every public function asks for it. Messages that hold a `Sink` are fine.
 - A struct may hold a `view` of another of its own type (`up: Option<view Group>`) and still be lent to a `fork`. No `Shared` is needed for a parent link.
 - `std.tasks.scope_cancelled()` is always false on the VM, so deterministic tests cannot see what depends on it. Blocked `recv` and `send` calls do wake there.
 - Calling a method on an `Atomic` field through `v.view_linear()[i].field` can pass `blood check` and then be refused when built (`[lower] unsupported ownership`). A small function that takes the element works.

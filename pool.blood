@@ -40,7 +40,7 @@ fn Slot.is_closed<S, M: ?Discard>(s: Slot<S, M>) -> bool {
 }
 
 /// Puts everything the actor has not handled aside, and returns how much of it was still counted as open.
-fn Slot.put_aside<S: std.Portable, M: ?Discard + std.Portable>(s: Slot<S, M>, mut kept: Kept) -> u64 {
+fn Slot.put_aside<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(s: Slot<S, M>, mut kept: Kept) -> u64 {
     loop {
         match move s.mailbox.try_recv() {
             .Ok(m) => { put(s.aside, move m); kept.mail = kept.mail + 1 },
@@ -58,7 +58,7 @@ fn Slot.put_aside<S: std.Portable, M: ?Discard + std.Portable>(s: Slot<S, M>, mu
 }
 
 /// The next message. Timers and the mailbox take turns while both have one.
-fn Slot.take<S: std.Portable, M: ?Discard + std.Portable>(s: Slot<S, M>, mut fired_first: bool, mut kept: Kept) -> Option<M> {
+fn Slot.take<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(s: Slot<S, M>, mut fired_first: bool, mut kept: Kept) -> Option<M> {
     if fired_first && s.waiting.load(.SeqCst) > 0 {
         fired_first = false
         return s.take_fired()
@@ -76,7 +76,7 @@ fn Slot.take<S: std.Portable, M: ?Discard + std.Portable>(s: Slot<S, M>, mut fir
 
 fn Slot.count_fired<S, M: ?Discard>(s: Slot<S, M>, n: u64) { let _ = s.waiting.fetch_add(n, .SeqCst) }
 
-fn Slot.take_fired<S: std.Portable, M: ?Discard + std.Portable>(s: Slot<S, M>) -> Option<M> {
+fn Slot.take_fired<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(s: Slot<S, M>) -> Option<M> {
     match move s.fired.try_recv() {
         .Ok(m) => { let _ = s.waiting.fetch_sub(1, .SeqCst); .Some(move m) },
         .Err(_) => .None,
@@ -169,7 +169,7 @@ pub struct Pool<S, M> {
 }
 
 /// A pool of actors numbered from 0, each with a mailbox for `capacity` messages.
-pub fn Pool.new<S: std.Portable, M: ?Discard + std.Portable>(
+pub fn Pool.new<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(
     actors: u64,
     capacity: u64,
     budget: u64,
@@ -211,7 +211,7 @@ pub fn Pool.new<S: std.Portable, M: ?Discard + std.Portable>(
 
 /// Sends to actor number `to` without waiting. The message comes back in `Full` if its mailbox is
 /// full, and in `Closed` if the actor has ended, was stopped, or the pool is closing.
-pub fn Pool.try_send<S: std.Portable, M: ?Discard + std.Portable>(
+pub fn Pool.try_send<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(
     p: Pool<S, M>,
     to: u64,
     move msg: M,
@@ -222,7 +222,7 @@ pub fn Pool.try_send<S: std.Portable, M: ?Discard + std.Portable>(
 
 /// [[Pool.try_send]] that waits for room. If the actor ends in the meantime, the message joins its
 /// unread mail. Not for use inside a handler of the same pool.
-pub fn Pool.send<S: std.Portable, M: ?Discard + std.Portable>(
+pub fn Pool.send<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(
     p: Pool<S, M>,
     to: u64,
     move msg: M,
@@ -239,7 +239,7 @@ pub fn Pool.send<S: std.Portable, M: ?Discard + std.Portable>(
 ///
 /// The handler may put the reply handle into a [[Pool.send_after]] message and answer later. No worker
 /// is held in the meantime.
-pub fn Pool.ask<S: std.Portable, M: ?Discard + std.Portable, R: std.Portable>(
+pub fn Pool.ask<S: std.Portable, M: ?Discard + std.Portable + std.Storable, R: std.Portable>(
     p: Pool<S, M>,
     to: u64,
     timeout_ns: u64,
@@ -259,7 +259,7 @@ pub fn Pool.ask<S: std.Portable, M: ?Discard + std.Portable, R: std.Portable>(
 /// - [[Pool.close]] does not wait for timers. What has not fired by then, or came due after its actor
 ///   had ended, is in [[Report]]'s `unfired`.
 /// - There is no cancel. Put a number in the message and ignore the ones that are out of date.
-pub fn Pool.send_after<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, to: u64, delay_ns: u64, move msg: M) {
+pub fn Pool.send_after<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, to: u64, delay_ns: u64, move msg: M) {
     assert to < p.slots.len_linear()
     p.expect(p.timers.set_for(delay_ns, Letter { to, msg: move msg }))
 }
@@ -267,7 +267,7 @@ pub fn Pool.send_after<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M
 /// Takes out the oldest crash that nobody has looked at yet, without waiting. The pool keeps the latest
 /// 256, of all actors together. Look before [[Pool.finish]]. Under [[Group.run_pool]] the crashes are
 /// in the group's log instead.
-pub fn Pool.next_crash<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) -> Option<Crash> {
+pub fn Pool.next_crash<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>) -> Option<Crash> {
     p.crashes.with { mut l => l.take() }
 }
 
@@ -280,7 +280,7 @@ pub fn Pool.next_crash<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M
 /// - It is no crash: it does not count against the restart limit, adds no backoff and is not in the
 ///   crash log. An actor that had ended starts with a clean restart history. The `restarts` of its
 ///   [[Exit]] count restarts after crashes only.
-pub fn Pool.restart<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64) -> bool {
+pub fn Pool.restart<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, actor: u64) -> bool {
     // Counted like a message until a worker has followed it, so that closing the pool waits for it.
     if !p.accept() { return false }
     p.give_order(actor, |order: u64| -> u64 { order + 2 - order % 2 })
@@ -293,13 +293,13 @@ pub fn Pool.restart<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, 
 /// - Returns at once, and from then on nobody can send to the actor.
 /// - Unread mail and timers are in the actor's [[Report]], unless a [[Pool.restart]] comes first.
 /// - A stop cuts a backoff short.
-pub fn Pool.stop<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64) -> bool {
+pub fn Pool.stop<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, actor: u64) -> bool {
     if p.slots.view_linear()[actor].is_closed() { return false }
     p.give_order(actor, |order: u64| -> u64 { order + 1 - order % 2 })
 }
 
 /// Replaces the actor's order and has a worker look at it. False if it was in force already.
-fn Pool.give_order<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64, next: |u64| -> u64 from {}) -> bool {
+fn Pool.give_order<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, actor: u64, next: |u64| -> u64 from {}) -> bool {
     let slots = p.slots.view_linear()
     if !Slot.raise(slots[actor], next) { return false }
     // As in `sent`: either this finds the actor out of line, or the worker sees the order.
@@ -322,13 +322,13 @@ fn Slot.raise<S, M: ?Discard>(s: Slot<S, M>, next: |u64| -> u64 from {}) -> bool
 }
 
 /// Takes no more messages. The workers handle what is queued and then return.
-pub fn Pool.close<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) {
+pub fn Pool.close<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>) {
     p.closing.store(true, .SeqCst)
     if p.open.load(.SeqCst) == 0 { p.end_line() }
 }
 
 /// Ends the pool once its workers have returned, and reports on every actor by number.
-pub fn Pool.finish<S: std.Portable, M: ?Discard + std.Portable>(move p: Pool<S, M>) -> Vec<Report<M>> {
+pub fn Pool.finish<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(move p: Pool<S, M>) -> Vec<Report<M>> {
     let Pool { slots, line, bell, sleepers, closing, timers, agenda, crashes, shut, .. } = move p
     let closed = std.sync.Atomic.into_inner(move closing)
     let was_shut = std.sync.Atomic.into_inner(move shut)
@@ -369,7 +369,7 @@ pub fn Pool.finish<S: std.Portable, M: ?Discard + std.Portable>(move p: Pool<S, 
 
 /// Runs actors on the calling thread until the pool is closed and empty, or the scope is
 /// cancelled. `init` and `receive` get the actor's number. Give every worker the same two.
-pub fn Pool.work<S: std.Portable, M: ?Discard + std.Portable>(
+pub fn Pool.work<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(
     p: Pool<S, M>,
     init: |u64| -> S from {},
     receive: |u64, mut S, move M| -> Step from {},
@@ -379,16 +379,16 @@ pub fn Pool.work<S: std.Portable, M: ?Discard + std.Portable>(
     }, |_actor: Option<u64>| -> () {})
 }
 
-fn Pool.record<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64, at: u64, why: str, verdict: Verdict) {
+fn Pool.record<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, actor: u64, at: u64, why: str, verdict: Verdict) {
     p.crashes.with { mut l => l.add([actor], at, why, verdict) }
 }
 
 /// Whether the pool is closed and every message handled.
-fn Pool.is_done<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) -> bool { p.line.is_closed() }
+fn Pool.is_done<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>) -> bool { p.line.is_closed() }
 
 /// The loop of one worker. `pulse` is as in [[serve]], `note` hears of every crash, and `work` of
 /// the actor whose code starts, or `.None` when it ends.
-fn Pool.serve_line<S: std.Portable, M: ?Discard + std.Portable>(
+fn Pool.serve_line<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(
     p: Pool<S, M>,
     init: |u64| -> S from {},
     receive: |u64, mut S, move M| -> Step from {},
@@ -431,7 +431,7 @@ fn Pool.serve_line<S: std.Portable, M: ?Discard + std.Portable>(
 
 /// An actor that can run at once: normally the one in the worker's own seat. Now and then the line or
 /// another seat goes first, so that two actors that keep sending to each other hold up nobody for good.
-fn Pool.without_waiting<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, seat: Option<u64>, turns: u64) -> Option<u64> {
+fn Pool.without_waiting<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, seat: Option<u64>, turns: u64) -> Option<u64> {
     if turns % (2 * FAIR_TURNS) == 0 {
         if p.seats.take_any() is .Some(actor) { return .Some(actor) }
     } else if turns % FAIR_TURNS == 0 {
@@ -440,15 +440,15 @@ fn Pool.without_waiting<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, 
     match seat { .Some(i) => p.seats.take(i), .None => .None }
 }
 
-fn Pool.first_in_line<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) -> Option<u64> { p.line.try_recv().ok() }
+fn Pool.first_in_line<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>) -> Option<u64> { p.line.try_recv().ok() }
 
-fn Pool.stand_up<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, seat: Option<u64>) {
+fn Pool.stand_up<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, seat: Option<u64>) {
     let .Some(i) = seat else { return }
     if p.seats.leave(i) is .Some(actor) { p.queue(actor) }
 }
 
 /// One turn of `actor`: up to `budget` messages.
-fn Pool.turn<S: std.Portable, M: ?Discard + std.Portable>(
+fn Pool.turn<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(
     p: Pool<S, M>,
     actor: u64,
     init: |u64| -> S from {},
@@ -557,14 +557,14 @@ fn Pool.turn<S: std.Portable, M: ?Discard + std.Portable>(
 
 /// Counts mail in again that was put aside. The restart that calls for it is still counted itself, so
 /// a closing pool cannot end in between.
-fn Pool.count_again<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64, mail: u64, fired: u64) {
+fn Pool.count_again<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, actor: u64, mail: u64, fired: u64) {
     let slots = p.slots.view_linear()
     Slot.count_fired(slots[actor], fired)
     let _ = p.open.fetch_add(mail + fired, .SeqCst)
 }
 
 /// Counts a message to `to` in, unless the pool is closing or the actor has ended.
-fn Pool.accept_for<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, to: u64) -> bool {
+fn Pool.accept_for<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, to: u64) -> bool {
     if !p.accept() { return false }
     if !p.slots.view_linear()[to].is_closed() { return true }
     p.settle(1)
@@ -572,14 +572,14 @@ fn Pool.accept_for<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, t
 }
 
 /// Counts a send in, unless the pool is closing.
-fn Pool.accept<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) -> bool {
+fn Pool.accept<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>) -> bool {
     let _ = p.open.fetch_add(1, .SeqCst)
     if !p.closing.load(.SeqCst) { return true }
     p.settle(1)
     false
 }
 
-fn Pool.sent<S: std.Portable, M: ?Discard + std.Portable>(
+fn Pool.sent<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(
     p: Pool<S, M>,
     to: u64,
     move result: Result<(), std.sync.SendError<M>>,
@@ -595,24 +595,24 @@ fn Pool.sent<S: std.Portable, M: ?Discard + std.Portable>(
 }
 
 /// Counts `n` messages off. The last one of a closing pool sends the workers home.
-fn Pool.settle<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, n: u64) {
+fn Pool.settle<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, n: u64) {
     if p.open.fetch_sub(n, .SeqCst) == n && p.closing.load(.SeqCst) { p.end_line() }
 }
 
 /// Sends the workers home.
-fn Pool.end_line<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) {
+fn Pool.end_line<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>) {
     std.sync.Channel.close(p.line)
     p.bell.close()
 }
 
 /// Puts an actor in line unless it stands there already.
-fn Pool.wake<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64) {
+fn Pool.wake<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, actor: u64) {
     if !Slot.step_in(p.slots.view_linear()[actor]) { p.queue(actor) }
 }
 
 /// [[Pool.wake]] for a message just sent. From a handler, the actor runs next on the same thread, which
 /// saves waking another one. Whoever had that place goes in line.
-fn Pool.wake_next<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64) {
+fn Pool.wake_next<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, actor: u64) {
     if Slot.step_in(p.slots.view_linear()[actor]) { return }
     match p.seats.mine() {
         .Some(i) => if p.seats.put(i, actor) is .Some(other) { p.queue(other) },
@@ -620,14 +620,14 @@ fn Pool.wake_next<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, ac
     }
 }
 
-fn Pool.queue<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64) {
+fn Pool.queue<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, actor: u64) {
     // The line only closes once every message is handled, and then nobody needs a turn.
     let _ = p.line.try_send(actor)
     p.bell.ring()
 }
 
 /// Notes that a timer is due at `due`.
-fn Pool.expect<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, due: u64) {
+fn Pool.expect<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, due: u64) {
     let known = p.next_due.load(.SeqCst)
     while due < known {
         let (found, done) = p.next_due.compare_exchange(known, due, .SeqCst, .SeqCst)
@@ -637,7 +637,7 @@ fn Pool.expect<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, due: 
 }
 
 /// Fires what is due, and says how long a worker may wait before it looks again.
-fn Pool.fire_timers<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) -> u64 {
+fn Pool.fire_timers<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>) -> u64 {
     let now = std.sync.wait_clock_ns()
     let due = p.next_due.load(.SeqCst)
     if due > now { return std.num.min(LOOK_UP_NS, due - now) }
@@ -668,7 +668,7 @@ fn Pool.fire_timers<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) 
 }
 
 /// Hands a due message, already counted in, to its actor.
-fn Pool.deliver<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, move letter: Letter<M>) {
+fn Pool.deliver<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, move letter: Letter<M>) {
     let Letter { to, msg } = move letter
     let slots = p.slots.view_linear()
     put(slots[to].fired, move msg)
@@ -679,7 +679,7 @@ fn Pool.deliver<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, move
 }
 
 /// Gives an actor that is backing off a turn at once, to follow an order.
-fn Pool.rouse<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64) {
+fn Pool.rouse<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, actor: u64) {
     let asleep = p.sleepers.with { mut all =>
         let before = all.len()
         all.retain { s => s.actor != actor }
@@ -688,7 +688,7 @@ fn Pool.rouse<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor:
     if asleep { p.queue(actor) }
 }
 
-fn Pool.wake_sleepers<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>) {
+fn Pool.wake_sleepers<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>) {
     let now = std.sync.wait_clock_ns()
     let due = p.sleepers.with { mut all =>
         let due: Vec<u64> = []

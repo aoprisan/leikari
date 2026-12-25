@@ -58,7 +58,7 @@ const LOOK_UP_NS: u64 = 5000000
 /// Runs one actor until it stops, its mailbox closes, its scope is cancelled, or it crashes more
 /// often than `policy` allows. `init` builds fresh state at the start and after every restart. The
 /// message that caused a crash is not redelivered.
-pub fn run<S, M: ?Discard + std.Portable>(
+pub fn run<S, M: ?Discard + std.Portable + std.Storable>(
     mailbox: std.sync.Channel<M>,
     policy: Policy,
     init: () -> S from {},
@@ -82,7 +82,7 @@ pub fn run<S, M: ?Discard + std.Portable>(
 /// - Pending timers survive a restart, just as queued messages do. A periodic timer that is to
 ///   outlive a crash must be set again before anything that can crash.
 /// - Timers that have not fired when the actor ends stay in `timers`.
-pub fn run_timed<S, M: ?Discard + std.Portable>(
+pub fn run_timed<S, M: ?Discard + std.Portable + std.Storable>(
     mailbox: std.sync.Channel<M>,
     timers: Timers<M>,
     policy: Policy,
@@ -113,7 +113,7 @@ fn rule(granted: Option<u64>) -> Ruling {
 /// The one loop every kind of actor runs. `next` waits, `crashed` rules on a restart, and `pulse`
 /// says what the group wants; it is told whether there is something in hand to handle first. `work` hears
 /// when the caller's code starts and ends.
-fn serve<S, M: ?Discard + std.Portable>(
+fn serve<S, M: ?Discard + std.Portable + std.Storable>(
     mailbox: std.sync.Channel<M>,
     init: () -> S from {},
     receive: |mut S, move M| -> Step from {},
@@ -190,7 +190,7 @@ fn back_off(wait_ns: u64, restarts: u64, pulse: |bool| -> Pulse from {}) -> Opti
     .None
 }
 
-fn wait_message<M: ?Discard + std.Portable>(mailbox: std.sync.Channel<M>) -> Got<M> {
+fn wait_message<M: ?Discard + std.Portable + std.Storable>(mailbox: std.sync.Channel<M>) -> Got<M> {
     let msg = try { mailbox.recv()? } catch { std.sync.ChannelClosed {} => { return .Ended } }
     .Message { msg: move msg }
 }
@@ -209,7 +209,7 @@ fn Rest.new() -> Rest { Rest { since: 0, fresh: true, timers_first: true } }
 
 /// Waits for a message, a due timer or the idle limit. `look_up_ns` bounds the wait and ends it
 /// with `Quiet`.
-fn wait_timed<M: ?Discard + std.Portable>(
+fn wait_timed<M: ?Discard + std.Portable + std.Storable>(
     mailbox: std.sync.Channel<M>,
     timers: Timers<M>,
     mut agenda: Agenda<M>,

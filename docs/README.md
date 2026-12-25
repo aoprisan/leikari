@@ -21,7 +21,7 @@
 | [8. Watching and steering](tutorial/8-watching.md) | Stuck actors, `restart` and `stop` |
 | [9. Testing](tutorial/9-testing.md) | The same schedule every time |
 
-You need Blood 0.0.22 (`just setup`). Run the programs from the top folder of the repository.
+You need Blood 0.0.23 (`just setup`). Run the programs from the top folder of the repository.
 
 ## What do I need?
 

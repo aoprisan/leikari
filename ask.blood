@@ -24,7 +24,7 @@ const ROOM_POLL_NS: u64 = 1000000
 ///
 /// `timeout_ns` covers the whole exchange: waiting for room in a full mailbox and then waiting for
 /// the reply.
-pub fn ask<M: ?Discard + std.Portable, R: std.Portable>(
+pub fn ask<M: ?Discard + std.Portable + std.Storable, R: std.Portable>(
     mailbox: std.sync.Channel<M>,
     timeout_ns: u64,
     make: |move std.sync.Sink<R>| -> M from {},
@@ -33,7 +33,7 @@ pub fn ask<M: ?Discard + std.Portable, R: std.Portable>(
 }
 
 /// The whole of an ask. `attempt` tries to send once, without waiting.
-fn exchange<M: ?Discard + std.Portable, R: std.Portable>(
+fn exchange<M: ?Discard + std.Portable + std.Storable, R: std.Portable>(
     timeout_ns: u64,
     make: |move std.sync.Sink<R>| -> M from {},
     attempt: |move M| -> Result<(), std.sync.SendError<M>>,
@@ -56,7 +56,7 @@ fn exchange<M: ?Discard + std.Portable, R: std.Portable>(
 
 /// Sends with a deadline, which `Channel` does not offer in Blood 0.0.22: it tries, pauses and
 /// tries again. An actor that is woken by a freed slot can be overtaken by a plain `send`.
-priv fn send_within<M: ?Discard + std.Portable>(
+priv fn send_within<M: ?Discard + std.Portable + std.Storable>(
     move msg: M,
     started: u64,
     timeout_ns: u64,
