@@ -1,0 +1,79 @@
+/// Who runs next on the same thread, for [[Pool]]. See docs/adr/0017-run-next.md.
+namespace leikari
+
+/// Workers beyond this number work without a seat.
+const SEATS: u64 = 16
+
+/// Every so many turns a worker looks at the line and at the other seats before its own.
+const FAIR_TURNS: u64 = 16
+
+/// One place per worker for the actor that it runs next. Only the worker itself puts one there, from
+/// inside a handler, and anyone may take it out.
+struct Seats {
+    /// The job that sits here, or 0. Apart from `next`, because every sender reads these and they
+    /// hardly ever change.
+    jobs: Vec<std.sync.Atomic<u64>>,
+    /// The actor's number plus one, or 0.
+    next: Vec<std.sync.Atomic<u64>>,
+}
+
+fn Seats.new() -> Seats {
+    let jobs = Vec.new_linear<std.sync.Atomic<u64>>()
+    let next = Vec.new_linear<std.sync.Atomic<u64>>()
+    for _ in 0..SEATS {
+        jobs.push_linear(std.sync.Atomic.new(0u64))
+        next.push_linear(std.sync.Atomic.new(0u64))
+    }
+    Seats { jobs: move jobs, next: move next }
+}
+
+/// Finds a free seat for the calling job. `.None` if all are taken.
+fn Seats.sit(s: Seats) -> Option<u64> {
+    let me = std.tasks.job_id()
+    let jobs = s.jobs.view_linear()
+    for i in 0..SEATS { if claim(jobs[i], me) { return .Some(i) } }
+    .None
+}
+
+/// Gives the seat back, and the actor that was to run next.
+fn Seats.leave(s: Seats, seat: u64) -> Option<u64> {
+    let jobs = s.jobs.view_linear()
+    let left = s.take(seat)
+    clear(jobs[seat])
+    left
+}
+
+/// The seat of the calling job, if it is a worker with one.
+fn Seats.mine(s: Seats) -> Option<u64> {
+    let me = std.tasks.job_id()
+    let jobs = s.jobs.view_linear()
+    for i in 0..SEATS { if holds(jobs[i], me) { return .Some(i) } }
+    .None
+}
+
+/// Makes `actor` the next one, and returns the one it pushes out.
+fn Seats.put(s: Seats, seat: u64, actor: u64) -> Option<u64> {
+    let next = s.next.view_linear()
+    seated(trade(next[seat], actor + 1))
+}
+
+/// Takes the next actor out. A single step, so that an actor never goes to two workers.
+fn Seats.take(s: Seats, seat: u64) -> Option<u64> {
+    let next = s.next.view_linear()
+    if holds(next[seat], 0) { return .None }
+    seated(trade(next[seat], 0))
+}
+
+/// Takes an actor out of any seat, for a worker with nothing better to do.
+fn Seats.take_any(s: Seats) -> Option<u64> {
+    for i in 0..SEATS { if s.take(i) is .Some(actor) { return .Some(actor) } }
+    .None
+}
+
+fn seated(n: u64) -> Option<u64> { if n == 0 { .None } else { .Some(n - 1) } }
+
+// Functions of their own, because of the finding about elements of `view_linear` in CLAUDE.md.
+fn claim(a: std.sync.Atomic<u64>, me: u64) -> bool { a.compare_exchange(0, me, .SeqCst, .SeqCst).1 }
+fn clear(a: std.sync.Atomic<u64>) { a.store(0, .SeqCst) }
+fn holds(a: std.sync.Atomic<u64>, n: u64) -> bool { a.load(.Relaxed) == n }
+fn trade(a: std.sync.Atomic<u64>, n: u64) -> u64 { a.swap(n, .SeqCst) }

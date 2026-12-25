@@ -112,7 +112,8 @@ All times are in nanoseconds. The comments in the source say more: `blood show l
 | Sending the message that crashed again and again | The actor gives up | Fix the cause. The message is gone on purpose |
 | Asking again after a `Timeout` | Something may happen twice | Ask again only if that does no harm |
 | `Pool.send` or `Pool.ask` in a handler of the same pool | All workers may wait for each other | `Pool.try_send` |
-| Blocking handlers in a pool | Each holds a worker | Give them threads: `run` or `Group` |
+| Waiting in a pool handler | Each holds a worker | Return, and go on when a message comes: `Pool.send_after`, or a reply. If it has to block, give it a thread: `run` or `Group` |
+| Sending first in a long pool handler | The other actor may start about 5 ms late | Send last |
 | Setting the next timer at the end of the handler | A crash ends the ticking | Set it first |
 | A window shorter than the longest backoff | The actor never gives up | Make the window longer |
 | Making mailboxes inside `run_group`'s `body` | Queued mail does not outlive a restart | Make them outside |

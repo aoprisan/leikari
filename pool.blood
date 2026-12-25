@@ -133,6 +133,8 @@ pub struct Report<M> { pub exit: Exit, pub left: Vec<M>, pub unfired: Vec<M> }
 /// - **A handler that blocks holds its worker.** With as many blocked handlers as workers the whole
 ///   pool stands still. Never use [[Pool.send]] or [[Pool.ask]] from a handler to reach the same pool:
 ///   use [[Pool.try_send]].
+/// - **An actor that a handler sends to runs next on the same thread**, once the handler's own turn is
+///   over. If that takes long, an idle worker takes the actor over within about 5 ms.
 /// - An actor's state is built when its first message arrives.
 /// - An actor that stops or gives up takes no more messages. The others go on. [[Pool.restart]] starts
 ///   it again, and [[Pool.stop]] ends one from outside.
@@ -145,6 +147,8 @@ pub struct Pool<S, M> {
     priv budget: u64,
     /// Actors with mail, in the order they got it.
     priv line: std.sync.Channel<u64>,
+    /// Actors that a handler has just sent to, one per worker. They run next and skip the line.
+    seats: Seats,
     priv sleepers: std.sync.Mutex<Vec<Sleeper>>,
     priv timers: Timers<Letter<M>>,
     /// The timers in order. Whoever takes it out of the channel is the only one to fire any.
@@ -195,6 +199,7 @@ pub fn Pool.new<S: std.Portable, M: ?Discard + std.Portable>(
         generation: std.sync.Atomic.new(0u64),
         shut: std.sync.Atomic.new(false),
         line: std.sync.Channel.unbounded<u64>(),
+        seats: Seats.new(),
         sleepers: std.sync.Mutex.new(Vec.new<Sleeper>()),
         open: std.sync.Atomic.new(0u64),
         closing: std.sync.Atomic.new(false),
@@ -387,17 +392,46 @@ fn Pool.serve_line<S: std.Portable, M: ?Discard + std.Portable>(
     note: |u64, u64, str, Verdict| -> () from {},
     work: |Option<u64>| -> () from {},
 ) needs { std.sys.Clock } {
+    let seat = p.seats.sit()
+    // Whoever was to run next here goes to the other workers.
+    defer p.stand_up(seat)
+    let turns: u64 = 0
     loop {
         if std.tasks.scope_cancelled() || pulse(false) is .Leave { return }
         p.wake_sleepers()
-        // Looking up now and then finds the sleepers and timers other workers left.
-        let next = p.line.recv_timeout(p.fire_timers())
-        match next {
+        let wait_ns = p.fire_timers()
+        turns = turns + 1
+        if p.without_waiting(seat, turns) is .Some(actor) {
+            p.turn(actor, init, receive, pulse, note, work)
+            continue()
+        }
+        // Looking up now and then finds the sleepers and timers other workers left, and whoever waits
+        // behind a slow handler.
+        match p.line.recv_timeout(wait_ns) {
             .Ok(actor) => p.turn(actor, init, receive, pulse, note, work),
-            .Err(why) => if why is .Closed { return },
+            .Err(why) => {
+                if why is .Closed { return }
+                if p.seats.take_any() is .Some(actor) { p.turn(actor, init, receive, pulse, note, work) }
+            },
         }
         continue()
     }
+}
+
+/// An actor that can run at once: normally the one in the worker's own seat. Now and then the line or
+/// another seat goes first, so that two actors that keep sending to each other hold up nobody for good.
+fn Pool.without_waiting<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, seat: Option<u64>, turns: u64) -> Option<u64> {
+    if turns % (2 * FAIR_TURNS) == 0 {
+        if p.seats.take_any() is .Some(actor) { return .Some(actor) }
+    } else if turns % FAIR_TURNS == 0 {
+        match p.line.try_recv() { .Ok(actor) => { return .Some(actor) }, .Err(_) => {} }
+    }
+    match seat { .Some(i) => p.seats.take(i), .None => .None }
+}
+
+fn Pool.stand_up<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, seat: Option<u64>) {
+    let .Some(i) = seat else { return }
+    if p.seats.leave(i) is .Some(actor) { p.queue(actor) }
 }
 
 /// One turn of `actor`: up to `budget` messages.
@@ -540,7 +574,7 @@ fn Pool.sent<S: std.Portable, M: ?Discard + std.Portable>(
     if result.is_ok() {
         // Pairs with the fence in `turn`: either this sees `in_line` off, or the worker sees the message.
         std.sync.fence(.SeqCst)
-        p.wake(to)
+        p.wake_next(to)
     } else {
         p.settle(1)
     }
@@ -555,6 +589,16 @@ fn Pool.settle<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, n: u6
 /// Puts an actor in line unless it stands there already.
 fn Pool.wake<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64) {
     if !Slot.step_in(p.slots.view_linear()[actor]) { p.queue(actor) }
+}
+
+/// [[Pool.wake]] for a message just sent. From a handler, the actor runs next on the same thread, which
+/// saves waking another one. Whoever had that place goes in line.
+fn Pool.wake_next<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64) {
+    if Slot.step_in(p.slots.view_linear()[actor]) { return }
+    match p.seats.mine() {
+        .Some(i) => if p.seats.put(i, actor) is .Some(other) { p.queue(other) },
+        .None => p.queue(actor),
+    }
 }
 
 fn Pool.queue<S: std.Portable, M: ?Discard + std.Portable>(p: Pool<S, M>, actor: u64) {
