@@ -24,7 +24,7 @@ The name: Icelandic for "actor" or "player".
 With Blood 0.0.23, in your project:
 
 ```sh
-blood pkg add https://github.com/aoprisan/leikari.git --name=leikari --branch=main --caps Clock,Random,Scheduler
+blood pkg add https://github.com/aoprisan/leikari.git --name=leikari --tag=v0.1.0 --caps Clock,Random,Scheduler
 ```
 
 `--caps` lists what leikari may use: the clock, random numbers for jitter, and threads. Blood refuses to add it without them.
@@ -148,3 +148,7 @@ just seeds 500   # every schedule test under 500 interleavings
 ```
 
 `PLAN.md` has the milestones, `docs/adr` the design decisions, and `CLAUDE.md` what we learned about the compiler.
+
+## Licence
+
+[MIT](LICENSE)
