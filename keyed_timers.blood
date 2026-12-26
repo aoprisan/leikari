@@ -1,0 +1,153 @@
+/// Many timers by key, as a pure state machine: no clock, task, channel or actor in here. The
+/// caller says what time it is.
+namespace leikari
+
+/// How a timer repeats.
+@derive(Copy, Eq, Show)
+pub enum Repeat {
+    /// Due at the first deadline plus whole periods, so it does not drift. Ticks that were missed
+    /// come as one, with a count, and the next is due at the next time on that grid.
+    FixedRate,
+    /// Due one period after the last tick was taken with [[KeyedTimers.pop_due]]. That is when it
+    /// was sent, not when its receiver was done with it. It never misses a tick.
+    FixedDelay,
+}
+
+/// A timer that has come due.
+@derive(Eq, Show)
+pub struct Fired<K, M> {
+    pub key: K,
+    /// The number of the arming it comes from: what `after` or `every` returned.
+    pub generation: u64,
+    /// When it was due. With `missed` ticks, the first of them.
+    pub due: u64,
+    /// How many more ticks of a `FixedRate` timer have passed since `due`. They will not come.
+    pub missed: u64,
+    pub msg: M,
+}
+
+/// What a slot holds: one armed timer.
+struct Alarm<K, M> {
+    key: K,
+    generation: u64,
+    due: u64,
+    /// The period of a timer that repeats.
+    again: Option<(u64, Repeat)>,
+    msg: M,
+}
+
+/// Timers by key, at most one for each. All times are nanoseconds on one monotonic clock of the
+/// caller's, such as `std.sys.Clock.now`.
+///
+/// - **Never early.** A timer comes out at or after its deadline.
+/// - **Equal deadlines** come out in no promised order. Different ones come out soonest first.
+/// - **A deadline past `std.u64.MAX`**, which is 584 years, never comes. Such a timer counts in
+///   `len` and can be cancelled or replaced.
+/// - **Generations.** Each arming gets a number that this value never gives again. A message that
+///   has come out may still wait in a queue when its timer is cancelled or replaced. So keep the
+///   number of the last arming, and ignore a [[Fired]] with another one.
+///
+/// Keys are found with `std.Map`, which does not resist keys chosen by an attacker.
+pub struct KeyedTimers<K, M> {
+    /// The deadlines, by slot. One that never comes is not in here.
+    priv heap: std.sys.TimerHeap,
+    priv slots: Vec<Option<Alarm<K, M>>>,
+    /// Slots to use again.
+    priv free: Vec<u64>,
+    priv places: Map<K, u64>,
+    priv last_generation: u64,
+}
+
+pub fn KeyedTimers.new<K: std.Eq + std.Hash + std.Clone + std.Storable, M: std.Clone + std.Storable>() -> KeyedTimers<K, M> {
+    KeyedTimers { heap: std.sys.TimerHeap.new(), slots: [], free: [], places: Map.new<K, u64>(), last_generation: 0 }
+}
+
+/// Arms `key` to come due once, `delay_ns` after `now`, and gives the number of this arming. If
+/// `key` was armed, this replaces that timer and discards its message.
+pub fn KeyedTimers.after<K: std.Eq + std.Hash + std.Clone + std.Storable, M: std.Clone + std.Storable>(
+    mut t: KeyedTimers<K, M>, now: u64, move key: K, delay_ns: u64, move msg: M,
+) -> u64 {
+    t.arm(now, move key, delay_ns, .None, move msg)
+}
+
+/// Like [[KeyedTimers.after]], but `key` comes due again and again, first after one period. It goes
+/// on until it is cancelled or replaced, and each tick has the same generation. A period of 0 is a
+/// broken contract, and traps.
+pub fn KeyedTimers.every<K: std.Eq + std.Hash + std.Clone + std.Storable, M: std.Clone + std.Storable>(
+    mut t: KeyedTimers<K, M>, now: u64, move key: K, period_ns: u64, repeat: Repeat, move msg: M,
+) -> u64 requires period_ns > 0 {
+    t.arm(now, move key, period_ns, .Some((period_ns, repeat)), move msg)
+}
+
+priv fn KeyedTimers.arm<K: std.Eq + std.Hash + std.Clone + std.Storable, M: std.Clone + std.Storable>(
+    mut t: KeyedTimers<K, M>, now: u64, move key: K, delay_ns: u64, again: Option<(u64, Repeat)>, move msg: M,
+) -> u64 {
+    t.last_generation += 1
+    let generation = t.last_generation
+    let slot = match t.places.get_cloned(key) {
+        .Some(slot) => slot,
+        .None => {
+            let slot = match t.free.try_pop() {
+                .Some(slot) => slot,
+                .None => { t.slots.push(.None); t.slots.len() - 1 },
+            }
+            t.places.insert(key.clone(), slot)
+            slot
+        },
+    }
+    let deadline = later(now, delay_ns)
+    t.heap.set(slot, deadline)
+    t.slots[slot] = .Some(Alarm { key: move key, generation, due: deadline ?? std.u64.MAX, again, msg: move msg })
+    generation
+}
+
+/// `now + ns`, or `.None` if that time never comes.
+fn later(now: u64, ns: u64) -> Option<u64> {
+    if ns > std.u64.MAX - now { .None } else { .Some(now + ns) }
+}
+
+/// Forgets the timer of `key` and discards its message. `false` if there was none.
+pub fn KeyedTimers.cancel<K: std.Eq + std.Hash + std.Clone + std.Storable, M: std.Clone + std.Storable>(
+    mut t: KeyedTimers<K, M>, key: K,
+) -> bool {
+    let .Some(slot) = t.places.remove(key) else { return false }
+    t.heap.set(slot, .None)
+    t.slots[slot] = .None
+    t.free.push(slot)
+    true
+}
+
+/// When the next timer is due. `.None` if none ever will be.
+pub fn KeyedTimers.next_due<K, M>(t: KeyedTimers<K, M>) -> Option<u64> { t.heap.next() }
+
+/// How many keys are armed.
+pub fn KeyedTimers.len<K, M>(t: KeyedTimers<K, M>) -> u64 { t.places.len() }
+
+/// Takes out one timer that is due at `now`, the one with the earliest deadline. Call it until it
+/// gives `.None`: that ends, as a timer that repeats is next due after `now`.
+///
+/// If `now` is earlier than in the last call, less is due, and that is all.
+pub fn KeyedTimers.pop_due<K: std.Eq + std.Hash + std.Clone + std.Storable, M: std.Clone + std.Storable>(
+    mut t: KeyedTimers<K, M>, now: u64,
+) -> Option<Fired<K, M>> {
+    let .Some(slot) = t.heap.pop_due(now) else { return .None }
+    // Unreachable: a slot with a deadline is in use.
+    let .Some(alarm) = move std.mem.take(mut t.slots[slot]) else { return .None }
+    let Alarm { key, generation, due, again, msg } = move alarm
+    let .Some((period, repeat)) = again else {
+        let _ = t.places.remove(key)
+        t.free.push(slot)
+        return .Some(Fired { key: move key, generation, due, missed: 0, msg: move msg })
+    }
+    let missed: u64 = match repeat { .FixedRate => (now - due) / period, .FixedDelay => 0 }
+    // At most `now`, so this cannot overflow.
+    let from = match repeat { .FixedRate => due + missed * period, .FixedDelay => now }
+    let deadline = later(from, period)
+    t.heap.set(slot, deadline)
+    let out = Fired { key: key.clone(), generation, due, missed, msg: msg.clone() }
+    t.slots[slot] = .Some(Alarm { key: move key, generation, due: deadline ?? std.u64.MAX, again, msg: move msg })
+    .Some(move out)
+}
+
+/// How many slots were ever needed at once.
+fn KeyedTimers.slot_count<K, M>(t: KeyedTimers<K, M>) -> u64 { t.slots.len() }

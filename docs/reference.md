@@ -64,6 +64,22 @@ All times are in nanoseconds. The comments in the source say more: `blood show l
 | `Timers.after(t, delay_ns, msg)` | Sends the actor `msg` after the delay. Only that actor should call it |
 | `Timers.into_vec(t) -> Vec<M>` | What never fired, soonest first |
 
+**`KeyedTimers`** holds many timers by key, for a loop of your own. It has no clock: you say what time it is. Nothing sends its messages yet, you take them out.
+
+| Call | What it does |
+|---|---|
+| `KeyedTimers.new()` | No timers. Keys need `Eq` and `Hash`, messages are plain values |
+| `KeyedTimers.after(t, now, key, delay_ns, msg) -> u64` | Arms `key` once, and replaces its timer if it has one. Gives the generation |
+| `KeyedTimers.every(t, now, key, period_ns, repeat, msg) -> u64` | The same, again and again. The period must not be 0 |
+| `KeyedTimers.cancel(t, key) -> bool` | Forgets the timer. `false` if there was none |
+| `KeyedTimers.next_due(t) -> Option<u64>` | When to look again |
+| `KeyedTimers.pop_due(t, now) -> Option<Fired<K, M>>` | One timer that is due. Call it until it gives `.None` |
+| `KeyedTimers.len(t) -> u64` | How many keys are armed |
+
+**`Repeat`**: `FixedRate` stays on its grid. `FixedDelay` counts from when the last tick was taken out, not from when it was handled.
+
+**`Fired`** has `key`, `generation`, `due`, `missed` and `msg`. `missed` counts the ticks of a fixed rate that were left out. If you queue the messages, compare `generation` with that of your last arming: one that was cancelled or replaced may still be in the queue.
+
 ## Groups
 
 | Call | What it does |

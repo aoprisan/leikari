@@ -1,0 +1,213 @@
+namespace leikari.keyed_timers_tests
+
+const MAX: u64 = std.u64.MAX
+
+/// Everything due at `now`, as `(key, generation, due, missed)`.
+fn drain(mut t: leikari.KeyedTimers<u64, u64>, now: u64) -> Vec<(u64, u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64, u64)> = []
+    while t.pop_due(now) is .Some(f) { out.push((f.key, f.generation, f.due, f.missed)) }
+    out
+}
+
+test "a timer fires once, at its deadline and not before" {
+    let t = leikari.KeyedTimers.new<str, str>()
+    let a = t.after(100, "t1", 50, "hello")
+    assert t.next_due() == .Some(150) && t.len() == 1
+    assert t.pop_due(149) == .None
+    assert t.pop_due(150) == .Some(leikari.Fired { key: "t1", generation: a, due: 150, missed: 0, msg: "hello" })
+    assert t.pop_due(MAX) == .None
+    assert t.next_due() == .None && t.len() == 0
+}
+
+test "a delay of 0 is due at once" {
+    let t = leikari.KeyedTimers.new<u64, u64>()
+    let _ = t.after(7, 1, 0, 0)
+    assert drain(mut t, 7) == [(1, 1, 7, 0)]
+}
+
+test "arming again replaces the timer, whatever kind either is" {
+    let t = leikari.KeyedTimers.new<u64, u64>()
+    let first = t.every(0, 1, 10, .FixedRate, 0)
+    let second = t.after(0, 1, 30, 0)
+    assert second != first && t.len() == 1
+    assert drain(mut t, 29) == []
+    assert drain(mut t, 100) == [(1, second, 30, 0)]
+    let _ = t.after(100, 1, 5, 0)
+    let last = t.every(100, 1, 20, .FixedDelay, 0)
+    assert drain(mut t, 119) == []
+    assert drain(mut t, 120) == [(1, last, 120, 0)]
+    assert t.len() == 1
+}
+
+test "cancel forgets a timer, and an unknown key is no mistake" {
+    let t = leikari.KeyedTimers.new<u64, u64>()
+    assert !t.cancel(1)
+    let _ = t.after(0, 1, 10, 0)
+    let _ = t.every(0, 2, 10, .FixedRate, 0)
+    assert t.cancel(1) && t.cancel(2)
+    assert !t.cancel(1) && t.len() == 0 && t.next_due() == .None
+    assert drain(mut t, 1000) == []
+}
+
+test "a message that came out before its timer was replaced has an old generation" {
+    let t = leikari.KeyedTimers.new<u64, u64>()
+    let _ = t.after(0, 1, 10, 0)
+    let queued = t.pop_due(10)
+    let current = t.after(10, 1, 10, 0)
+    assert queued is .Some(f) && f.generation != current
+}
+
+test "a fixed rate stays on its grid and gives missed ticks as one" {
+    let t = leikari.KeyedTimers.new<u64, u64>()
+    let g = t.every(3, 1, 10, .FixedRate, 0)
+    assert drain(mut t, 13) == [(1, g, 13, 0)]
+    // Late, but nothing missed.
+    assert drain(mut t, 32) == [(1, g, 23, 0)]
+    // 33, 43 and 53 have passed.
+    assert drain(mut t, 60) == [(1, g, 33, 2)]
+    assert t.next_due() == .Some(63)
+    assert drain(mut t, 63) == [(1, g, 63, 0)]
+}
+
+test "a fixed delay counts from when the tick was taken, and never misses one" {
+    let t = leikari.KeyedTimers.new<u64, u64>()
+    let g = t.every(3, 1, 10, .FixedDelay, 0)
+    assert drain(mut t, 60) == [(1, g, 13, 0)]
+    assert t.next_due() == .Some(70)
+}
+
+test "equal deadlines all come out" {
+    let t = leikari.KeyedTimers.new<u64, u64>()
+    for key in 0u64..100 { let _ = t.after(0, key, 10, 0) }
+    let _ = t.after(0, 100, 9, 0)
+    let got = drain(mut t, 10)
+    assert got.len() == 101 && got[0].0 == 100
+    let seen: Set<u64> = Set.new()
+    for f in got { seen.insert(f.0) }
+    assert seen.len() == 101
+}
+
+test "deadlines at the end of time" {
+    let t = leikari.KeyedTimers.new<u64, u64>()
+    // The last moment there is can still be reached.
+    let _ = t.after(MAX - 5, 1, 5, 0)
+    // One later never comes, but it can be cancelled.
+    let _ = t.after(MAX - 5, 2, 6, 0)
+    let _ = t.after(1, 3, MAX, 0)
+    assert t.next_due() == .Some(MAX) && t.len() == 3
+    assert drain(mut t, MAX) == [(1, 1, MAX, 0)]
+    assert t.next_due() == .None && t.len() == 2
+    assert t.cancel(2) && t.cancel(3)
+    // One that never comes can be replaced by one that does.
+    let _ = t.after(9, 4, MAX, 0)
+    let soon = t.after(9, 4, 1, 0)
+    assert drain(mut t, 10) == [(4, soon, 10, 0)]
+    // A repeating timer reaches the end and stays there.
+    for repeat in [leikari.Repeat.FixedRate, .FixedDelay] {
+        let g = t.every(MAX - 10, 5, 7, repeat, 0)
+        assert drain(mut t, MAX) == [(5, g, MAX - 3, 0)]
+        assert t.len() == 1 && t.next_due() == .None
+    }
+}
+
+test "a clock that jumps far ahead counts in one step" {
+    let t = leikari.KeyedTimers.new<u64, u64>()
+    let g = t.every(0, 1, 1, .FixedRate, 0)
+    assert drain(mut t, MAX) == [(1, g, 1, MAX - 1)]
+    assert t.next_due() == .None
+}
+
+test "slots are used again" {
+    let t = leikari.KeyedTimers.new<u64, u64>()
+    for round in 0u64..1000 {
+        let now = round * 10
+        let _ = t.after(now, round * 2, 5, 0)
+        let _ = t.every(now, round * 2 + 1, 5, .FixedRate, 0)
+        assert drain(mut t, now + 5).len() == 2
+        assert t.cancel(round * 2 + 1)
+    }
+    assert t.len() == 0 && t.slot_count() == 2
+}
+
+/// One timer in a plain list. `due` is `.None` if it never comes.
+@derive(Copy)
+struct Plain { key: u64, generation: u64, due: Option<u64>, period: u64, repeat: Option<leikari.Repeat>, msg: u64 }
+
+fn plus(a: u64, b: u64) -> Option<u64> { try a.checked_add(b) }
+
+/// The earliest deadline in the list.
+fn soonest(all: Vec<Plain>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for p in all {
+        if p.due is .Some(d) { if d < (best ?? MAX) || best.is_none() { best = .Some(d) } }
+    }
+    best
+}
+
+/// Whether `f` is a right answer to `pop_due(now)`. Changes the list as it should be afterwards.
+fn accept(mut all: Vec<Plain>, now: u64, f: leikari.Fired<u64, u64>) -> bool {
+    let .Some(at) = (all.find_index { p => p.key == f.key }) else { return false }
+    let p = all[at]
+    if p.due != .Some(f.due) || soonest(all) != .Some(f.due) || f.due > now { return false }
+    if p.generation != f.generation || p.msg != f.msg { return false }
+    let .Some(repeat) = p.repeat else { let _ = all.swap_remove(at) ?? p; return f.missed == 0 }
+    if repeat is .FixedDelay { all[at].due = plus(now, p.period); return f.missed == 0 }
+    // One tick at a time, where the real one divides.
+    let missed: u64 = 0
+    let next = plus(f.due, p.period)
+    while next is .Some(n) {
+        if n > now { break }
+        missed += 1
+        next = plus(n, p.period)
+    }
+    all[at].due = next
+    f.missed == missed
+}
+
+test "it does what a plain list does" {
+    verify.property(seed: 41, trials: 600) { mut t =>
+        let timers = leikari.KeyedTimers.new<u64, u64>()
+        let all: Vec<Plain> = []
+        // A third of the runs end at the end of time.
+        let now: u64 = match t.pick(3) { 0 => 0, 1 => 1_000_000, _ => MAX - t.pick(400) }
+        let right = true
+        let most: u64 = 0
+        for step in 0u64..60 {
+            let key = t.pick(6)
+            match t.pick(7) {
+                0 | 1 => {
+                    // Few different delays, so that many deadlines are equal.
+                    let delay = t.pick(8) * 5
+                    let generation = timers.after(now, key, delay, step)
+                    all.retain { p => p.key != key }
+                    all.push(Plain { key, generation, due: plus(now, delay), period: 0, repeat: .None, msg: step })
+                }
+                2 => {
+                    let period = 1 + t.pick(12)
+                    let repeat = if t.pick(2) == 0 { leikari.Repeat.FixedRate } else { leikari.Repeat.FixedDelay }
+                    let generation = timers.every(now, key, period, repeat, step)
+                    all.retain { p => p.key != key }
+                    all.push(Plain { key, generation, due: plus(now, period), period, repeat: .Some(repeat), msg: step })
+                }
+                3 => {
+                    let had = all.len()
+                    all.retain { p => p.key != key }
+                    if timers.cancel(key) != (all.len() < had) { right = false }
+                }
+                4 => { now = now.saturating_add(t.pick(60)) }
+                // The clock steps back.
+                5 => { now = now.saturating_sub(t.pick(10)) }
+                // Not always all of them, so that others are armed and cancelled in between.
+                _ => for _ in 0..(1 + t.pick(8)) {
+                    match timers.pop_due(now) {
+                        .Some(f) => { if !accept(mut all, now, f) { right = false } }
+                        .None => { if soonest(all) is .Some(d) && d <= now { right = false } }
+                    }
+                }
+            }
+            most = std.num.max(most, all.len())
+            if timers.len() != all.len() || timers.next_due() != soonest(all) { right = false }
+        }
+        right && timers.slot_count() == most
+    }
+}

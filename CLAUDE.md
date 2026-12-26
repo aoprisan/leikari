@@ -54,6 +54,7 @@ Those with a small example were retried on 0.0.23.
 - Generic functions are only fully checked where they are used with concrete types: `blood test` can refuse what `blood check` passes.
 - A `fork` inside a `for` loop uses up a closure parameter of the same function, and only `blood build` or `test` says so (`UseUninit`): `fn f(w: || -> ()) .. { scope { for _ in 0..2 { v.push_linear(fork { 1 }) }; w(); .. } }`. One `fork` without a loop is fine. `examples/sandpile.blood` paints from a task of its own instead.
 - `for x in move xs` over an array literal only lends `x`, so a linear element cannot be consumed (`view_escapes`). Declare it as a `Vec`: `let xs: Vec<std.sync.Channel<M>> = [..]`.
+- `dbg` in a test makes `blood test` run it natively, also one with `Tasks.Deterministic`. Tasks run inline there, so it can hang until the 30 s limit. Take the `dbg` out, or use `--engine vm`.
 
 ## Syntax that is easy to get wrong
 
