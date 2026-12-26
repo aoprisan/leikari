@@ -332,7 +332,10 @@ pub fn Group.run_timed<S, M: ?Discard + std.Portable + std.Storable>(
     let desk = g.sit([child])
     let exit = serve(
         mailbox, init, receive,
-        || -> Got<M> { wait_timed(mailbox, timers, mut agenda, mut rest, idle_ns, .Some(LOOK_UP_NS)) },
+        || -> Got<M> {
+            agenda.collect(timers)
+            wait_timed(mailbox, mut rest, idle_ns, .Some(LOOK_UP_NS), |now: u64, fire: bool| -> Look<M> { agenda.look(now, fire) })
+        },
         idle,
         |now: u64, why: str| -> Ruling { g.crashed(child, now, why) },
         |in_hand: bool| -> Pulse { g.pulse(child, in_hand) },

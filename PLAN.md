@@ -31,5 +31,6 @@ Milestones 1 to 24 are done.
     4. **Actor use.** Done: `actor_timers_tests.blood`, tutorial 9, ADR 23. Messages to self, idle calls and backoff existed already (milestone 6).
     5. **Example and benchmark.** Done: `examples/connection.blood`, with a response timeout, a keepalive and backoff. `examples/timer_bench.blood`, with 10, 1,000 and 100,000 armed timers. The numbers are in the README.
 24. **Durations.** Done: `std.time.Duration` in all public calls, before the first release (ADR 22).
+25. **Timers by key in the actor's own loop.** Done: `run_keyed` and `Group.run_keyed`, ADR 24. A cancelled timer never arrives, and a full mailbox keeps none out.
 
 Out of scope: clustering, remote actors, persistence, hot reload, cron.

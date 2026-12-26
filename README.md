@@ -63,6 +63,7 @@ let unread = std.sync.Channel.into_vec(move mailbox)
 |---|---|
 | `run` | One actor: its state, one mailbox, one message at a time, restarts after a crash |
 | `run_timed`, `Timers` | The same with messages to self after a delay, and an idle call |
+| `run_keyed`, `OwnTimers` | The same with timers by key, once or repeated, in the actor's own loop. A cancelled one never arrives |
 | `TimerDriver` | One task that serves many timers by key, once or repeated, and sends a message when one is due |
 | `KeyedTimers` | The same without the task, for a loop of your own |
 | `ask`, `Pool.ask`, `answer` | Request and reply with one deadline. Forgetting to answer does not compile |

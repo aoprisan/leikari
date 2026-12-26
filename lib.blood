@@ -97,7 +97,10 @@ pub fn run_timed<S, M: ?Discard + std.Portable + std.Storable>(
     let agenda = Agenda.new<M>()
     let exit = serve(
         mailbox, init, receive,
-        || -> Got<M> { wait_timed(mailbox, timers, mut agenda, mut rest, idle_ns, .None) },
+        || -> Got<M> {
+            agenda.collect(timers)
+            wait_timed(mailbox, mut rest, idle_ns, .None, |now: u64, fire: bool| -> Look<M> { agenda.look(now, fire) })
+        },
         idle,
         |now: u64, _why: str| -> Ruling { rule(history.rule(policy, now)) },
         |_in_hand: bool| -> Pulse { Pulse.Go },
@@ -113,9 +116,9 @@ fn rule(granted: Option<u64>) -> Ruling {
 
 /// The one loop every kind of actor runs. `next` waits, `crashed` rules on a restart, and `pulse`
 /// says what the group wants; it is told whether there is something in hand to handle first. `work` hears
-/// when the caller's code starts and ends.
-fn serve<S, M: ?Discard + std.Portable + std.Storable>(
-    mailbox: std.sync.Channel<M>,
+/// when the caller's code starts and ends. The mailbox is only asked whether it is closed.
+fn serve<S, M: ?Discard + std.Portable + std.Storable, Q: ?Discard + std.Portable>(
+    mailbox: std.sync.Channel<Q>,
     init: () -> S from {},
     receive: |mut S, move M| -> Step from {},
     next: || -> Got<M> from { next },
@@ -196,6 +199,15 @@ fn wait_message<M: ?Discard + std.Portable + std.Storable>(mailbox: std.sync.Cha
     .Message { msg: move msg }
 }
 
+/// What [[wait_timed]] hears about the timers.
+enum Look<M> {
+    Due { msg: M },
+    /// One is due, and stays where it is. The wait ends with `Idle`.
+    Ring,
+    /// None is due, or none may fire. When the next one is.
+    Next { at: Option<u64> },
+}
+
 /// Where an actor with timers stands between two waits.
 @derive(Copy)
 struct Rest {
@@ -209,32 +221,35 @@ struct Rest {
 fn Rest.new() -> Rest { Rest { since: 0, fresh: true, timers_first: true } }
 
 /// Waits for a message, a due timer or the idle limit. `look_up_ns` bounds the wait and ends it
-/// with `Quiet`.
+/// with `Quiet`. `look` takes out a timer that is due, if it is told to fire, or says when the next one is.
 fn wait_timed<M: ?Discard + std.Portable + std.Storable>(
     mailbox: std.sync.Channel<M>,
-    timers: Timers<M>,
-    mut agenda: Agenda<M>,
     mut rest: Rest,
     idle_ns: Option<u64>,
     look_up_ns: Option<u64>,
+    look: |u64, bool| -> Look<M> from {},
 ) -> Got<M> {
     let started = std.sync.wait_clock_ns()
-    agenda.collect(timers)
     if rest.fresh { rest.since = started; rest.fresh = false }
     loop {
         let now = std.sync.wait_clock_ns()
         // A cancelled scope fires no more timers, or one that sets itself again would keep the
         // scope from ending.
         let firing = !std.tasks.scope_cancelled()
-        let ready = match agenda.next_due() { .Some(at) => firing && at <= now, .None => false }
-        if ready && rest.timers_first {
-            if move agenda.pop() is .Some(timer) {
-                let Timer { msg, .. } = move timer
+        let next_due: Option<u64> = match move look(now, firing && rest.timers_first) {
+            .Due { msg } => {
                 rest.timers_first = false
                 rest.fresh = true
                 return .Message { msg: move msg }
-            }
+            },
+            .Ring => {
+                rest.timers_first = false
+                rest.fresh = true
+                return .Idle
+            },
+            .Next { at } => at,
         }
+        let ready = match next_due { .Some(at) => firing && at <= now, .None => false }
         rest.timers_first = true
         match move mailbox.try_recv() {
             .Ok(msg) => { rest.fresh = true; return .Message { msg: move msg } },
@@ -242,7 +257,7 @@ fn wait_timed<M: ?Discard + std.Portable + std.Storable>(
         }
         if ready { continue() }
 
-        let wait = until(agenda.next_due(), now)
+        let wait = until(next_due, now)
         if idle_ns is .Some(limit) {
             let quiet = now - rest.since
             if quiet >= limit { rest.fresh = true; return .Idle }

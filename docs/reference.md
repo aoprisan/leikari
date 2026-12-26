@@ -10,6 +10,7 @@ The comments in the source say more: `blood show leikari.Group.run`, for example
 |---|---|
 | `run(mailbox, policy, init, receive) -> Exit` | Runs an actor on the calling thread until it ends |
 | `run_timed(mailbox, timers, policy, idle_after, init, receive, idle) -> Exit` | The same with timers, and `idle` after `idle_after` without anything to do (`.None`: never) |
+| `run_keyed(mailbox, policy, init, receive, wrap) -> Exit` | `run` with `OwnTimers`, which `init` and `receive` get as an argument. `wrap` turns a `Fired` into the actor's kind of message |
 
 `init` builds the state: `() -> S`. `receive` handles a message: `(mut S, move M) -> Step`. `idle` gets the state only.
 
@@ -66,6 +67,14 @@ The comments in the source say more: `blood show leikari.Group.run`, for example
 | `Timers.after(t, delay, msg)` | Sends the actor `msg` after the delay. Only that actor should call it |
 | `Timers.into_vec(t) -> Vec<M>` | What never fired, soonest first |
 
+**`OwnTimers`** are timers by key in the loop of one [`run_keyed`](#actors) actor. What is cancelled or replaced never arrives, so there are no numbers to compare. They belong to the state: every start begins without any, so arm them in `init`.
+
+| Call | What it does |
+|---|---|
+| `OwnTimers.after(t, key, delay, msg)` | Arms `key` once, and replaces its timer if it has one |
+| `OwnTimers.every(t, key, period, repeat, msg)` | The same, again and again. The period must be longer than 0 |
+| `OwnTimers.cancel(t, key)` | Forgets the timer, if there is one |
+
 **`TimerDriver`** serves many timers by key on one thread. When one is due, it sends a message to a channel, such as an actor's mailbox. Any task may arm and cancel.
 
 | Call | What it does |
@@ -84,7 +93,7 @@ The driver never waits for the destination. A message for which there is no room
 
 **`Repeat`**: `FixedRate` stays on its grid. `FixedDelay` counts from when the last message was sent, not from when it was handled.
 
-**`Fired`** has `key`, `generation`, `due`, `missed` and `msg`. `missed` counts the ticks of a fixed rate that were left out. **A message may already be queued when its timer is cancelled or replaced**, so compare `generation` with that of your last arming.
+**`Fired`** has `key`, `generation`, `due`, `missed` and `msg`. `missed` counts the ticks of a fixed rate that were left out. With `OwnTimers` the generation is always 0 and says nothing. With the others, **a message may already be queued when its timer is cancelled or replaced**, so compare `generation` with that of your last arming.
 
 **`KeyedTimers`** is the same without the task, for a loop of your own. It has no clock: you say what time it is, and take the messages out. Its lengths of time are nanoseconds too, as they are added to `now`.
 
@@ -105,6 +114,7 @@ The driver never waits for the destination. A message for which there is no room
 | `Group.new(strategy, policy, children)` | A group with children numbered from 0 |
 | `Group.run(g, child, mailbox, init, receive)` | `run` as a child |
 | `Group.run_timed(g, child, mailbox, timers, idle_after, init, receive, idle)` | `run_timed` as a child |
+| `Group.run_keyed(g, child, mailbox, init, receive, wrap)` | `run_keyed` as a child |
 | `Group.run_group(g, child, strategy, policy, children, body)` | A whole group as a child. `body` starts its children, and is called again for each restart |
 | `Group.run_pool(g, child, pool, workers, init, receive)` | A whole pool as a child, on `workers` threads |
 | `Group.shutdown(g)` | Ends all children, last one first. Returns at once |
@@ -156,5 +166,6 @@ The driver never waits for the destination. A message for which there is no room
 | Acting on every `Fired` | A timer that was cancelled or replaced seems to fire | Compare its `generation` with the last one |
 | Not arming in `init` | After a crash an old timer goes on, and the new state ignores it | Arm or cancel every key in `init` |
 | Closing the `TimerDriver` before its actor has ended | `after` gives `.None`, and no timeout comes | Join the actor, then `close` |
+| Cancelling one task while an actor beside it is to go on | The actor ends as `Cancelled`, as `Task.cancel` cancels the whole scope. The simulated scheduler does not show it | Join the actors first, then cancel what never ends by itself |
 | Never reading `refused` | Memory grows while a timer repeats and its destination is full | Read it, or use `every` only where somebody listens |
 | Two actors that `ask` each other | Both wait until the deadline | Let one side `send` |

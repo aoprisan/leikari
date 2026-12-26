@@ -1,0 +1,41 @@
+/// Tutorial 9: the watchdog again, with the timers in the actor's own loop.
+namespace leikari_examples.tutorial.own_watchdog
+
+@derive(Copy)
+enum Msg { Reading(u64), Report, Silence }
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// Expects a reading every 200 ms.
+fn watchdog(mailbox: std.sync.Channel<Msg>) -> leikari.Exit needs { std.sys.Clock, std.sys.Stdio } {
+    leikari.run_keyed(mailbox, .{ max_restarts: 1 },
+        { (timers: leikari.OwnTimers<str, ()>) -> () =>
+            say("watching")
+            timers.after("silence", std.time.millis(200), ())
+        },
+        { (mut _s: (), timers: leikari.OwnTimers<str, ()>, move m: Msg) -> leikari.Step =>
+            match m {
+                .Reading(n) => {
+                    say("reading $n")
+                    timers.after("silence", std.time.millis(200), ())
+                },
+                .Report => {
+                    say("a long report")
+                    std.sys.Clock.sleep(std.time.millis(600))
+                },
+                .Silence => { return leikari.Step.Crash { reason: "silence" } },
+            }
+            leikari.Step.Continue
+        },
+        { (move _f: leikari.Fired<str, ()>) -> Msg => Msg.Silence })
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let mailbox = std.sync.Channel.new<Msg>(8)
+        for m in [Msg.Reading(1), .Report, .Reading(2)] { let _ = mailbox.send(m) }
+        let exit = scope { let actor = fork { watchdog(mailbox) }; std.tasks.Task.join_ok(move actor) }
+        say("ended: $exit")
+        std.sync.Channel.release(move mailbox)
+    }
+}

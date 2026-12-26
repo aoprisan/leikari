@@ -1,0 +1,345 @@
+/// Timers by key in the actor's own loop: exact times, and what a crash, a full mailbox and a group do.
+namespace leikari.own_timers_tests
+
+const MS: u64 = 1000000
+
+fn ms(n: u64) -> std.time.Duration { std.time.nanos(n * MS) }
+
+fn nap(n: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(ms(n)) }
+
+@derive(Copy, Eq, Show)
+enum Msg {
+    /// Arms a key, or arms it anew.
+    Arm { key: u64, ms: u64 },
+    Every { key: u64, ms: u64, repeat: leikari.Repeat },
+    Cancel { key: u64 },
+    /// Is busy first, then does the same as `Arm` and `Cancel`.
+    SlowArm { busy: u64, key: u64, ms: u64 },
+    SlowCancel { busy: u64, key: u64 },
+    ArmAndBoom { key: u64, ms: u64 },
+    Note(u64),
+    Stop,
+    Due { key: u64, missed: u64 },
+}
+
+fn wrap(f: leikari.Fired<u64, ()>) -> Msg { .Due { key: f.key, missed: f.missed } }
+
+/// Notes `(time in ms, key or note, missed)`.
+fn handle(t: leikari.OwnTimers<u64, ()>, log: std.sync.Channel<(u64, u64, u64)>, m: Msg) -> leikari.Step needs { std.sys.Clock } {
+    match m {
+        .Arm { key, ms: n } => t.after(key, ms(n), ()),
+        .Every { key, ms: n, repeat } => t.every(key, ms(n), repeat, ()),
+        .Cancel { key } => t.cancel(key),
+        .SlowArm { busy, key, ms: n } => { nap(busy); t.after(key, ms(n), ()) },
+        .SlowCancel { busy, key } => { nap(busy); t.cancel(key) },
+        .ArmAndBoom { key, ms: n } => { t.after(key, ms(n), ()); return leikari.Step.Crash { reason: "boom" } },
+        .Note(n) => { let _ = log.send((std.sys.Clock.now() / MS, n, 0)) },
+        .Stop => { return leikari.Step.Stop },
+        .Due { key, missed } => { let _ = log.send((std.sys.Clock.now() / MS, key, missed)) },
+    }
+    leikari.Step.Continue
+}
+
+/// One actor. Every state of its begins with a timer 100 after 50 ms, if `first`.
+fn with_actor(room: u64, first: bool, policy: leikari.Policy, body: |std.sync.Channel<Msg>| -> () from {}) -> (leikari.Exit, Vec<(u64, u64, u64)>)
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    let mailbox = std.sync.Channel.new<Msg>(room)
+    let log = std.sync.Channel.new<(u64, u64, u64)>(0)
+    let exit = scope {
+        let actor = fork {
+            leikari.run_keyed(mailbox, policy,
+                { (t: leikari.OwnTimers<u64, ()>) -> () => if first { t.after(100, ms(50), ()) } },
+                { (mut _s: (), t: leikari.OwnTimers<u64, ()>, move m: Msg) -> leikari.Step => handle(t, log, m) },
+                { (move f: leikari.Fired<u64, ()>) -> Msg => wrap(f) })
+        }
+        body(mailbox)
+        std.sync.Channel.close(mailbox)
+        std.tasks.Task.join_ok(move actor)
+    }
+    std.sync.Channel.release(move mailbox)
+    (exit, std.sync.Channel.into_vec(move log))
+}
+
+fn play(room: u64, first: bool, policy: leikari.Policy, script: Vec<(u64, Msg)>, end: u64) -> (leikari.Exit, Vec<(u64, u64, u64)>)
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    with_actor(room, first, policy, { (mailbox: std.sync.Channel<Msg>) -> () =>
+        let now: u64 = 0
+        for (at, m) in script {
+            nap(at - now)
+            now = at
+            let _ = mailbox.send(m)
+        }
+        nap(end - now)
+    })
+}
+
+@tag("vm")
+test "timers come at their time, soonest first, and a new one replaces the old" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (exit, heard) = play(0, true, .{}, [(0, Msg.Arm { key: 1, ms: 30 }), (0, .Arm { key: 2, ms: 10 }), (0, .Arm { key: 3, ms: 20 }),
+            (5, .Arm { key: 1, ms: 40 }), (12, .Cancel { key: 3 }), (12, .Cancel { key: 9 })], 80)
+        assert exit == .Closed { restarts: 0 }
+        assert heard == [(10, 2, 0), (45, 1, 0), (50, 100, 0)]
+    }
+}
+
+@tag("vm")
+test "a timer that was due already never comes once it is cancelled" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // Both are due at 10, while the handler sleeps until 35. With a driver they would wait in the mailbox.
+        let (_, heard) = play(0, false, .{}, [(0, Msg.Arm { key: 1, ms: 10 }), (5, .SlowCancel { busy: 30, key: 1 })], 80)
+        assert heard.is_empty()
+    }
+}
+
+@tag("vm")
+test "a timer that was due already never comes once it is replaced" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (_, heard) = play(0, false, .{}, [(0, Msg.Arm { key: 1, ms: 10 }), (5, .SlowArm { busy: 30, key: 1, ms: 20 })], 80)
+        assert heard == [(55, 1, 0)]
+    }
+}
+
+@tag("vm")
+test "a crash takes the timers with it, and init arms its own" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // Key 1 is due during the backoff, from 20 to 40, key 2 after it. Neither was heard of by `init`.
+        let (exit, heard) = play(0, true, .{ backoff: std.time.millis(20) }, [(0, Msg.Arm { key: 1, ms: 30 }), (0, .Every { key: 3, ms: 15, repeat: .FixedRate }),
+            (20, .ArmAndBoom { key: 2, ms: 45 })], 120)
+        assert exit == .Closed { restarts: 1 }
+        assert heard == [(15, 3, 0), (90, 100, 0)]
+    }
+}
+
+@tag("vm")
+test "a repeating timer keeps to its grid and counts what it missed" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (_, heard) = play(0, false, .{}, [(0, Msg.Every { key: 1, ms: 10, repeat: .FixedRate }), (12, .SlowCancel { busy: 33, key: 9 })], 65)
+        assert heard == [(10, 1, 0), (45, 1, 2), (50, 1, 0), (60, 1, 0)]
+    }
+}
+
+@tag("vm")
+test "with a fixed delay the next period starts when the last one was handled" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (_, heard) = play(0, false, .{}, [(0, Msg.Every { key: 1, ms: 10, repeat: .FixedDelay }), (12, .SlowCancel { busy: 33, key: 9 })], 70)
+        assert heard == [(10, 1, 0), (45, 1, 0), (55, 1, 0), (65, 1, 0)]
+    }
+}
+
+@tag("vm")
+test "a full mailbox keeps no timer out" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // Room for one, and every message takes 10 ms, so the mailbox is full while the timer is due.
+        let script: Vec<(u64, Msg)> = [(0, Msg.Arm { key: 1, ms: 5 })]
+        for _ in 0u64..5 { script.push((0, .SlowCancel { busy: 10, key: 9 })) }
+        let (exit, heard) = play(1, false, .{}, script, 0)
+        assert exit == .Closed { restarts: 0 }
+        assert heard == [(10, 1, 0)]
+    }
+}
+
+@tag("vm")
+test "a timer that is always due does not starve the mailbox" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let mailbox = std.sync.Channel.new<Msg>(0)
+        for n in 1u64..=5 { let _ = mailbox.send(.Note(n)) }
+        let _ = mailbox.send(.Stop)
+        let spins: u64 = 0
+        let exit = leikari.run_keyed(mailbox, .{}, { (t: leikari.OwnTimers<u64, ()>) -> () => t.after(1, ms(0), ()) },
+            { (mut _s: (), t: leikari.OwnTimers<u64, ()>, move m: Msg) -> leikari.Step =>
+                match m {
+                    .Due { .. } => {
+                        spins += 1
+                        t.after(1, ms(0), ())
+                        // Ends a starved actor, so that the test fails instead of running forever.
+                        if spins > 20 { leikari.Step.Stop } else { leikari.Step.Continue }
+                    },
+                    .Stop => leikari.Step.Stop,
+                    _ => leikari.Step.Continue,
+                }
+            },
+            { (move f: leikari.Fired<u64, ()>) -> Msg => wrap(f) })
+        std.sync.Channel.release(move mailbox)
+        assert exit == .Stopped { restarts: 0 }
+        assert spins == 6
+    }
+}
+
+@tag("vm")
+test "an actor that stops leaves its timers behind, and nothing waits for them" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let start = std.sys.Clock.now()
+        let (exit, heard) = with_actor(0, true, .{}, { (mailbox: std.sync.Channel<Msg>) -> () => let _ = mailbox.send(.Stop) })
+        assert exit == .Stopped { restarts: 0 } && heard.is_empty() && std.sys.Clock.now() == start
+    }
+}
+
+/// When a watch of `limit` has to go off, given when readings and crashes happen, all without backoff.
+fn alarms(events: Vec<u64>, limit: u64, end: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let last: u64 = 0
+    for at in events {
+        if at - last > limit { out.push(last + limit) }
+        last = at
+    }
+    if end - last > limit { out.push(last + limit) }
+    out
+}
+
+@tag("vm")
+test "a watch goes off after every silence and at no other time" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rng = std.rand.seeded(seed)
+        let script: Vec<(u64, Msg)> = []
+        let at: u64 = 0
+        for _ in 0u64..40 {
+            // Never exactly the limit of 50, where either may come first.
+            let gap = 1 + rng.below(98)
+            at += if gap == 50 { 51 } else { gap }
+            // A crash builds a state that arms the watch as well.
+            script.push((at, if rng.below(4) == 0 { Msg.ArmAndBoom { key: 100, ms: 7 } } else { .Arm { key: 100, ms: 50 } }))
+        }
+        let end = at + 75
+        let (_, heard) = play(0, true, .{ max_restarts: 100, backoff: std.time.nanos(0) }, script, end)
+        assert heard.map { h => h.0 } == alarms(script.map { x => x.0 }, 50, end)
+    }
+}
+
+/// Two children, one for all. Child 1 crashes again and again, often at the very moment when a timer of
+/// child 0 is due. Every state of child 0 has a number, and so has every timer. Gives how many timers came
+/// and how many of them to a state that was not theirs.
+fn mixed_up(seed: u64) -> (u64, u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let rng = std.rand.seeded(seed)
+    let g = leikari.Group.new(.OneForAll, .{ max_restarts: 1000, backoff: std.time.nanos(0) }, 2)
+    let quiet = std.sync.Channel.new<(u64, u64)>(0)
+    let crashing = std.sync.Channel.new<u64>(0)
+    let lives = std.sync.Atomic.new(0u64)
+    let out = scope {
+        let timed = fork {
+            let came: u64 = 0
+            let wrong: u64 = 0
+            let _ = g.run_keyed(0, quiet,
+                { (t: leikari.OwnTimers<u64, u64>) -> u64 =>
+                    let life = lives.fetch_add(1, .Relaxed)
+                    t.every(1, std.time.millis(1), .FixedRate, life)
+                    life
+                },
+                { (mut life: u64, _t: leikari.OwnTimers<u64, u64>, move m: (u64, u64)) -> leikari.Step =>
+                    came += 1
+                    if m.1 != life { wrong += 1 }
+                    leikari.Step.Continue
+                },
+                { (move f: leikari.Fired<u64, u64>) -> (u64, u64) => (f.key, f.msg) })
+            (came, wrong)
+        }
+        let other = fork { g.run(1, crashing, { => () }, { (mut _s: (), move _m: u64) -> leikari.Step => leikari.Step.Crash { reason: "boom" } }) }
+        for _ in 0u64..60 {
+            std.sys.Clock.sleep(std.time.nanos(MS / 2 * (1 + rng.below(6))))
+            let _ = crashing.send(0)
+        }
+        nap(10)
+        g.shutdown()
+        let _ = std.tasks.Task.join_ok(move other)
+        std.tasks.Task.join_ok(move timed)
+    }
+    leikari.Group.release(move g)
+    std.sync.Channel.release(move quiet)
+    std.sync.Channel.release(move crashing)
+    out
+}
+
+@tag("vm")
+test "in a group no timer of an old state meets a new one" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (came, wrong) = mixed_up(seed)
+        assert came > 0 && wrong == 0
+    }
+}
+
+test "the same on real threads" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let (came, wrong) = mixed_up(7)
+        assert came > 0 && wrong == 0
+    }
+}
+
+@tag("vm")
+test "in a group a restart on request arms anew, and a shutdown ends it" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let mailbox = std.sync.Channel.new<Msg>(0)
+        let log = std.sync.Channel.new<(u64, u64, u64)>(0)
+        let g = leikari.Group.new(.OneForOne, .{}, 1)
+        let exit = scope {
+            let actor = fork {
+                g.run_keyed(0, mailbox, { (t: leikari.OwnTimers<u64, ()>) -> () => t.every(1, ms(100), .FixedRate, ()) },
+                    { (mut _s: (), t: leikari.OwnTimers<u64, ()>, move m: Msg) -> leikari.Step => handle(t, log, m) },
+                    { (move f: leikari.Fired<u64, ()>) -> Msg => wrap(f) })
+            }
+            nap(150)
+            assert g.restart(0)
+            nap(130)
+            g.shutdown()
+            std.tasks.Task.join_ok(move actor)
+        }
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move mailbox)
+        assert exit == .Shutdown { restarts: 1 }
+        // The child looks for a restart every 5 ms.
+        let heard = std.sync.Channel.into_vec(move log)
+        assert heard.len() == 2 && heard[0].0 == 100 && heard[1].0 >= 250 && heard[1].0 <= 255
+    }
+}
+
+test "none comes early and none after its cancel, on real threads" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let mailbox = std.sync.Channel.new<Msg>(4)
+        let (early, late, heard) = scope {
+            let actor = fork {
+                let early: u64 = 0
+                let late: u64 = 0
+                let heard: u64 = 0
+                let since: u64 = 0
+                let on = false
+                let _ = leikari.run_keyed(mailbox, .{}, { (_t: leikari.OwnTimers<u64, ()>) -> () => () },
+                    { (mut _s: (), t: leikari.OwnTimers<u64, ()>, move m: Msg) -> leikari.Step =>
+                        match m {
+                            .Due { .. } => {
+                                heard += 1
+                                if !on { late += 1 } else if std.sys.Clock.now() < since + MS / 5 { early += 1 }
+                                on = false
+                            },
+                            .Cancel { .. } => { t.cancel(1); on = false },
+                            _ => { since = std.sys.Clock.now(); t.after(1, std.time.nanos(MS / 5), ()); on = true },
+                        }
+                        leikari.Step.Continue
+                    },
+                    { (move f: leikari.Fired<u64, ()>) -> Msg => wrap(f) })
+                (early, late, heard)
+            }
+            for i in 0u64..3000 {
+                let _ = mailbox.send(if i % 3 == 2 { Msg.Cancel { key: 1 } } else { .Note(i) })
+                if i % 20 == 0 { std.sys.Clock.sleep(std.time.nanos(1000 * (190 + i % 30))) }
+            }
+            nap(5)
+            std.sync.Channel.close(mailbox)
+            std.tasks.Task.join_ok(move actor)
+        }
+        std.sync.Channel.release(move mailbox)
+        assert early == 0 && late == 0 && heard >= 1
+    }
+}

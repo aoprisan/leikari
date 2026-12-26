@@ -88,15 +88,32 @@ The report takes 600 ms, so the timer of reading 1 fires in the middle of it. Af
 - **A full mailbox refuses timers too.** The message goes to `refused`, and the actor never hears of it. Give the mailbox room, and look into `refused`.
 - This is not real-time. Do not use it as a safety function.
 
+## Without the driver
+
+If only the actor itself sets its timers, `run_keyed` is simpler. It is `run` with timers by key in the actor's own loop, and passes them to `init` and to the handler:
+
+```blood examples/tutorial/own_watchdog.blood
+    leikari.run_keyed(mailbox, .{ max_restarts: 1 },
+        { (timers: leikari.OwnTimers<str, ()>) -> () =>
+            say("watching")
+            timers.after("silence", std.time.millis(200), ())
+        },
+```
+
+There is no number to compare. What the handler replaces or cancels never arrives, however late it does so. After a crash the old timers are gone, and `init` arms new ones.
+
+A timer that is due during a long handler comes right after it, before the next reading. So the watchdog now goes off at the long report, not at the silence after it. If a long handler is no silence, let it arm the key again when it is done.
+
 ## Which timers?
 
-| | `Timers` ([lesson 4](4-timers.md)) | `TimerDriver` |
-|---|---|---|
-| Threads | None of its own | One for each driver |
-| Goes through the mailbox | No, so it cannot be refused | Yes |
-| Replace, cancel, repeat | By hand, with a number in the message | By key |
-| Who may set one | Only the actor | Any task |
+| | `Timers` ([lesson 4](4-timers.md)) | `OwnTimers` | `TimerDriver` |
+|---|---|---|---|
+| Threads | None of its own | None of its own | One for each driver |
+| Goes through the mailbox | No, so it cannot be refused | No, so it cannot be refused | Yes |
+| Replace, cancel, repeat | By hand, with a number in the message | By key | By key, and compare the number |
+| After a crash | Go on | Gone, `init` arms new ones | Go on, `init` replaces them |
+| Who may set one | Only the actor | Only the actor | Any task |
 
-For one or two timers take `Timers`. Take a `TimerDriver` for many timers that mostly do not fire, or if others set them. A driver has one destination, so each actor needs its own. In a [`Pool`](7-pools.md) use `Pool.send_after`.
+For one or two timers take `Timers`, for timers by key `run_keyed`. Take a `TimerDriver` if others set them, or if they go to something other than an actor. In a [`Pool`](7-pools.md) use `Pool.send_after`.
 
 Next: [10. Testing](10-testing.md)

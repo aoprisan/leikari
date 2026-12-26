@@ -43,13 +43,14 @@ Those with a small example were retried on 0.0.23.
 - A `with` block written directly inside another `Mutex.with` was refused by `blood test` in some places on 0.0.22 (`unsupported construct: malformed`). The plain form `a.with { mut x => b.with { mut y => .. } }` builds on both.
 - New in 0.0.23: a generic function that moves a message out of one closure and into another needs `M: std.Storable` besides `std.Portable`, or it is refused with `view_escapes` or `moved_read_param` (`serve`, `ask`). So every public function asks for it. Messages that hold a `Sink` are fine.
 - A struct may hold a `view` of another of its own type (`up: Option<view Group>`) and still be lent to a `fork`. No `Shared` is needed for a parent link.
+- `Task.cancel` cancels the whole scope, not one task: siblings see `scope_cancelled()`. That is documented, but easy to miss, as the VM does not show it.
 - `std.tasks.scope_cancelled()` is always false on the VM, so deterministic tests cannot see what depends on it. Blocked `recv` and `send` calls do wake there.
 - Calling a method on an `Atomic` field through `v.view_linear()[i].field` can pass `blood check` and then be refused when built (`[lower] unsupported ownership`). A small function that takes the element works.
 - `f(v.view_linear()[i], k)` passes `blood check` and is refused when built (`BorrowedDef`) as soon as there is a second argument. Name the view first: `let all = v.view_linear()`, then `f(all[i], k)`.
 - A closure parameter that may hand its own `move` argument back needs a type without a `from` clause: `|move M| -> Result<(), SendError<M>>`. With `from {}` it is refused (`view_escapes`).
 - A `linear struct` of ours cannot be lent to a `fork` (`worker_violation`). A plain struct that holds a `Channel` can, and is linear through that field anyway.
 - `match move` on a `linear enum` wrapper does not consume it when the payload is `Copy` (`linear_not_consumed`). A plain enum works.
-- Two closures passed to one call cannot both change the same local (`call_aliases`).
+- Two closures passed to one call cannot both change the same local (`call_aliases`), nor both call a closure that the function around them was given (`aliased_call_arguments`). So `serve` gets one closure for messages and timers (`Call` in `own_timers.blood`).
 - Trait methods cannot carry a caller's effects, so handlers are inline closures, not an `Actor` trait.
 - `for_n_unordered`, `par_for` and friends run at most 64 tasks at once. Tasks that wait for each other need a `fork` each.
 - Generic functions are only fully checked where they are used with concrete types: `blood test` can refuse what `blood check` passes.

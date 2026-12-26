@@ -120,6 +120,18 @@ fn Agenda.next_due<M: ?Discard + std.Portable + std.Storable>(a: Agenda<M>) -> O
     if n == 0 { .None } else { .Some(a.pending.view_linear()[0].due) }
 }
 
+/// See [[wait_timed]].
+fn Agenda.look<M: ?Discard + std.Portable + std.Storable>(mut a: Agenda<M>, now: u64, fire: bool) -> Look<M> {
+    let due = a.next_due()
+    if fire && (match due { .Some(at) => at <= now, .None => false }) {
+        if move a.pop() is .Some(timer) {
+            let Timer { msg, .. } = move timer
+            return .Due { msg: move msg }
+        }
+    }
+    .Next { at: due }
+}
+
 /// Takes out the timer that is due next.
 fn Agenda.pop<M: ?Discard + std.Portable + std.Storable>(mut a: Agenda<M>) -> Option<Timer<M>> {
     let n = a.pending.len_linear()

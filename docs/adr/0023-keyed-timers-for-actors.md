@@ -9,7 +9,7 @@
 
 **Not done.**
 - *The driver clears its timers at a restart.* It would have to know of actors, and the timers of others with it.
-- *A `run_keyed` with the timers in the actor's own loop.* It would save the thread and could not be refused by a full mailbox. `Timers` with a number does that today for a few timers. Worth another look if somebody has many actors with many timers each.
+- *(Done since, ADR 24.) A `run_keyed` with the timers in the actor's own loop.* It would save the thread and could not be refused by a full mailbox. `Timers` with a number does that today for a few timers. Worth another look if somebody has many actors with many timers each.
 - *One driver for several actors.* It has one destination. The caller can send on from there.
 
 **What step 4 asked for besides** exists since milestone 6: messages to self (`Timers.after`), an idle call (`run_timed`) and backoff with jitter (`Policy`).

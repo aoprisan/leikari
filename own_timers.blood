@@ -1,0 +1,202 @@
+/// Timers by key in an actor's own loop: [[run_keyed]] and [[Group.run_keyed]]. No task of their own, and
+/// nothing goes through the mailbox.
+namespace leikari
+
+/// The timers by key of one actor, at most one for each key. [[run_keyed]] makes them and hands them to
+/// `init` and `receive`, which are the only ones to use them.
+///
+/// - **What is cancelled or replaced never arrives**, not even if it was due already. So there are no
+///   numbers to compare, as there are with a [[TimerDriver]].
+/// - **They belong to the state.** A restart discards them with it, so `init` arms what the actor needs.
+/// - A timer fires at or after its time, never before, and only between two messages. It may be late by any
+///   amount. This is not real-time: do not use it for a safety function or to control real equipment.
+pub struct OwnTimers<K, T> {
+    /// What was asked for since the loop last looked. Without a bound, as the loop is the one that asks.
+    priv orders: std.sync.Channel<OwnOrder<K, T>>,
+}
+
+enum OwnOrder<K, T> {
+    Arm { at: u64, key: K, delay: u64, again: Option<(u64, Repeat)>, msg: T },
+    Cancel { key: K },
+}
+
+/// Arms `key` to fire once, `delay` from now. If `key` was armed, this replaces that timer.
+pub fn OwnTimers.after<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    t: OwnTimers<K, T>, move key: K, delay: std.time.Duration, move msg: T,
+) {
+    t.ask(.Arm { at: std.sync.wait_clock_ns(), key: move key, delay: ns_of(delay), again: .None, msg: move msg })
+}
+
+/// Like [[OwnTimers.after]], but fires again and again, first after one period, until the timer is
+/// cancelled or replaced. A period of 0 or less is a broken contract, and traps.
+///
+/// With `FixedDelay` the next period starts just before the message is handled.
+pub fn OwnTimers.every<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    t: OwnTimers<K, T>, move key: K, period: std.time.Duration, repeat: Repeat, move msg: T,
+) requires sponn.to_nanos(period) > 0 {
+    let ns = ns_of(period)
+    t.ask(.Arm { at: std.sync.wait_clock_ns(), key: move key, delay: ns, again: .Some((ns, repeat)), msg: move msg })
+}
+
+/// Forgets the timer of `key`, if it has one. It will not arrive.
+pub fn OwnTimers.cancel<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    t: OwnTimers<K, T>, move key: K,
+) {
+    t.ask(.Cancel { key: move key })
+}
+
+fn OwnTimers.new<K: std.Portable + std.Storable, T: std.Portable + std.Storable>() -> OwnTimers<K, T> {
+    OwnTimers { orders: std.sync.Channel.unbounded<OwnOrder<K, T>>() }
+}
+
+fn OwnTimers.release<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(move t: OwnTimers<K, T>) {
+    let OwnTimers { orders } = move t
+    std.sync.Channel.release(move orders)
+}
+
+priv fn OwnTimers.ask<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(t: OwnTimers<K, T>, move order: OwnOrder<K, T>) {
+    put(t.orders, move order)
+}
+
+/// Does all that was asked for, in order.
+fn OwnTimers.settle<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    t: OwnTimers<K, T>, mut armed: KeyedTimers<K, T>,
+) {
+    loop {
+        match move t.orders.try_recv() {
+            .Ok(.Arm { at, key, delay, again, msg }) => armed.arm(at, move key, 0, delay, again, move msg),
+            .Ok(.Cancel { key }) => { let _ = armed.cancel(key) },
+            .Err(_) => { return },
+        }
+        continue()
+    }
+}
+
+/// What the loop keeps for an actor: its state, and the timers that belong to it. As they are one value,
+/// no timer of an old state can meet a new one, whoever crashed.
+struct Owner<S, K, T> { state: S, armed: KeyedTimers<K, T> }
+
+/// No timer is armed that will ever be due.
+const NEVER: u64 = std.u64.MAX
+
+/// A new state with timers of its own.
+fn own<S, K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    timers: OwnTimers<K, T>, due: std.sync.Atomic<u64>, init: |OwnTimers<K, T>| -> S from {},
+) -> Owner<S, K, T> {
+    let state = init(timers)
+    let armed = KeyedTimers.new<K, T>()
+    timers.settle(mut armed)
+    due.store(armed.next_due() ?? NEVER, .Relaxed)
+    Owner { state: move state, armed: move armed }
+}
+
+/// What the loop calls the actor for.
+enum Call<M> {
+    Mail { msg: M },
+    /// A timer is due. It is taken out only now: if the state was rebuilt since the wait ended, there is none.
+    Ring,
+}
+
+fn attend<S, M: ?Discard + std.Portable + std.Storable, K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    mut o: Owner<S, K, T>, timers: OwnTimers<K, T>, due: std.sync.Atomic<u64>, receive: |mut S, OwnTimers<K, T>, move M| -> Step from {},
+    wrap: |move Fired<K, T>| -> M from {}, move call: Call<M>,
+) -> Step {
+    let step: Step = match move call {
+        .Mail { msg } => receive(mut o.state, timers, move msg),
+        .Ring => match move o.armed.pop_due(std.sync.wait_clock_ns()) {
+            .Some(fired) => receive(mut o.state, timers, wrap(move fired)),
+            .None => Step.Continue,
+        },
+    }
+    timers.settle(mut o.armed)
+    due.store(o.armed.next_due() ?? NEVER, .Relaxed)
+    step
+}
+
+fn wait_keyed<M: ?Discard + std.Portable + std.Storable>(
+    mailbox: std.sync.Channel<M>, due: std.sync.Atomic<u64>, mut rest: Rest, look_up_ns: Option<u64>,
+) -> Got<Call<M>> {
+    match move wait_timed(mailbox, mut rest, .None, look_up_ns, |now: u64, fire: bool| -> Look<M> { look_at<M>(due, now, fire) }) {
+        .Message { msg } => .Message { msg: .Mail { msg: move msg } },
+        .Idle => .Message { msg: .Ring },
+        .Quiet => .Quiet,
+        .Ended => .Ended,
+    }
+}
+
+/// See [[wait_timed]].
+fn look_at<M: ?Discard>(due: std.sync.Atomic<u64>, now: u64, fire: bool) -> Look<M> {
+    let at = due.load(.Relaxed)
+    if fire && at != NEVER && at <= now { .Ring } else { .Next { at: if at == NEVER { .None } else { .Some(at) } } }
+}
+
+/// [[run]] for an actor with [[OwnTimers]]. `wrap` turns what fires into the actor's kind of message.
+///
+/// - A due timer and a queued message take turns, so neither starves the other, and a full mailbox keeps
+///   no timer out.
+/// - Every start begins without timers, also after a crash. `init` arms them.
+/// - What is still armed when the actor ends does not fire.
+pub fn run_keyed<
+    S,
+    M: ?Discard + std.Portable + std.Storable,
+    K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+>(
+    mailbox: std.sync.Channel<M>,
+    policy: Policy,
+    init: |OwnTimers<K, T>| -> S from {},
+    receive: |mut S, OwnTimers<K, T>, move M| -> Step from {},
+    wrap: |move Fired<K, T>| -> M from {},
+) -> Exit needs { std.sys.Clock } {
+    let history = Restarts.new()
+    let timers = OwnTimers.new<K, T>()
+    let due = std.sync.Atomic.new(NEVER)
+    let rest = Rest.new()
+    let exit = serve(
+        mailbox,
+        || -> Owner<S, K, T> { own(timers, due, init) },
+        |mut o: Owner<S, K, T>, move c: Call<M>| -> Step { attend(mut o, timers, due, receive, wrap, move c) },
+        || -> Got<Call<M>> { wait_keyed(mailbox, due, mut rest, .None) },
+        |mut _o: Owner<S, K, T>| -> Step { Step.Continue },
+        |now: u64, _why: str| -> Ruling { rule(history.rule(policy, now)) },
+        |_in_hand: bool| -> Pulse { Pulse.Go },
+        |_on: bool| -> () {},
+    )
+    timers.release()
+    exit
+}
+
+/// Runs child number `child` like [[run_keyed]].
+pub fn Group.run_keyed<
+    S,
+    M: ?Discard + std.Portable + std.Storable,
+    K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+>(
+    g: Group,
+    child: u64,
+    mailbox: std.sync.Channel<M>,
+    init: |OwnTimers<K, T>| -> S from {},
+    receive: |mut S, OwnTimers<K, T>, move M| -> Step from {},
+    wrap: |move Fired<K, T>| -> M from {},
+) -> Exit needs { std.sys.Clock } {
+    g.enter(child)
+    let timers = OwnTimers.new<K, T>()
+    let due = std.sync.Atomic.new(NEVER)
+    let rest = Rest.new()
+    let desk = g.sit([child])
+    let exit = serve(
+        mailbox,
+        || -> Owner<S, K, T> { own(timers, due, init) },
+        |mut o: Owner<S, K, T>, move c: Call<M>| -> Step { attend(mut o, timers, due, receive, wrap, move c) },
+        || -> Got<Call<M>> { wait_keyed(mailbox, due, mut rest, .Some(LOOK_UP_NS)) },
+        |mut _o: Owner<S, K, T>| -> Step { Step.Continue },
+        |now: u64, why: str| -> Ruling { g.crashed(child, now, why) },
+        |in_hand: bool| -> Pulse { g.pulse(child, in_hand) },
+        |on: bool| -> () { g.work(desk, .None, on) },
+    )
+    timers.release()
+    g.rise(desk)
+    g.leave(child, exit)
+    exit
+}
