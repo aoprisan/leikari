@@ -11,6 +11,6 @@
 
 **Negative lengths** count as 0, so a delay that is overdue is due at once. Failing would add a case to every call for something that rarely matters. The period of `TimerDriver.every` must be longer than 0, by contract.
 
-**sponn** ([spoon](https://github.com/aoprisan/spoon)) reads the nanoseconds, because std plans to make that field private. It needs no capabilities and defines no type of its own, so nobody who uses leikari has to know it. Its constructors fail on overflow and cannot be used while a channel is alive, so the examples use those of `std.time`, which trap instead.
+**[sponn](https://github.com/aoprisan/sponn)** reads the nanoseconds, because std plans to make that field private. It needs no capabilities and defines no type of its own, so nobody who uses leikari has to know it. Its constructors fail on overflow and cannot be used while a channel is alive, so the examples use those of `std.time`, which trap instead.
 
 **Consequence.** The longest wait is 292 years instead of 584.
