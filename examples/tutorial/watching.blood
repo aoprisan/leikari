@@ -27,8 +27,8 @@ pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
             let old = fork { child(g, 0, mailbox, done) }
             let _ = mailbox.send(.Slow(400))
             // Who has been at one message for 100 ms or more?
-            while g.busy(100 * MS).is_empty() { nap(5) }
-            for b in g.busy(100 * MS) { say("stuck: ${b.path}") }
+            while g.busy(std.time.millis(100)).is_empty() { nap(5) }
+            for b in g.busy(std.time.millis(100)) { say("stuck: ${b.path}") }
 
             // Takes effect once the handler has returned.
             say("restart: ${g.restart(0)}")

@@ -44,7 +44,7 @@ If one fails, Blood prints a `--replay` command that runs exactly that schedule 
 The simulated scheduler switches only at certain points, so keep a few tests with `std.tasks.PoolTasks` and `std.sys.Clock.Live` too. In those, **wait for an event, not for a time**: a sleep of 20 ms is plenty here and too short on a busy machine. Lesson 5 waits like this:
 
 ```blood examples/tutorial/groups.blood
-        while g.next_crash() is .None { std.sys.Clock.sleep(std.time.nanos(MS)) }
+        while g.next_crash() is .None { std.sys.Clock.sleep(std.time.millis(1)) }
 ```
 
 ## Where to go from here

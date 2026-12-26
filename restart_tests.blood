@@ -27,7 +27,7 @@ fn count(g: leikari.Group, seat: u64, id: u64, mailbox: std.sync.Channel<Msg>, l
 /// Three children have counted to 5. Child 1 is restarted, and each gets another 1.
 fn restart_the_middle(strategy: leikari.Strategy) -> (Vec<u64>, Vec<leikari.Exit>) needs { std.sys.Clock, std.tasks.Tasks } {
     // No crash is allowed, so a restart that counted as one would show.
-    let g = leikari.Group.new(strategy, .{ max_restarts: 0, backoff_ns: 1000 * MS }, 3)
+    let g = leikari.Group.new(strategy, .{ max_restarts: 0, backoff: std.time.seconds(1) }, 3)
     let boxes: Vec<std.sync.Channel<Msg>> = [std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8)]
     let log = std.sync.Channel.new<u64>(0)
     let exits: Vec<leikari.Exit> = scope {

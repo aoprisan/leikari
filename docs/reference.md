@@ -1,13 +1,15 @@
 # Reference
 
-All times are in nanoseconds. The comments in the source say more: `blood show leikari.Group.run`, for example.
+Lengths of time are `std.time.Duration`: `std.time.millis(50)`, `std.time.seconds(5)`. A negative one counts as 0. Points in time, such as `now` and `at_ns`, are readings of `std.sys.Clock.now` in nanoseconds.
+
+The comments in the source say more: `blood show leikari.Group.run`, for example.
 
 ## One actor
 
 | Call | What it does |
 |---|---|
 | `run(mailbox, policy, init, receive) -> Exit` | Runs an actor on the calling thread until it ends |
-| `run_timed(mailbox, timers, policy, idle_ns, init, receive, idle) -> Exit` | The same with timers, and `idle` after `idle_ns` without anything to do (`.None`: never) |
+| `run_timed(mailbox, timers, policy, idle_after, init, receive, idle) -> Exit` | The same with timers, and `idle` after `idle_after` without anything to do (`.None`: never) |
 
 `init` builds the state: `() -> S`. `receive` handles a message: `(mut S, move M) -> Step`. `idle` gets the state only.
 
@@ -31,12 +33,12 @@ All times are in nanoseconds. The comments in the source say more: `blood show l
 
 ## Restarts
 
-**`Policy`** has the fields `max_restarts` (3), `window_ns` (5 s), `backoff_ns` (0), `max_backoff_ns` (0) and `jitter_seed` (none). Write only those you change: `.{ max_restarts: 5 }`.
+**`Policy`** has the fields `max_restarts` (3), `window` (5 s), `backoff` (0), `max_backoff` (0) and `jitter_seed` (none). Write only those you change: `.{ max_restarts: 5 }`.
 
 | Call | What it does |
 |---|---|
 | `Policy.jittered(p) -> Policy` | The same policy with a random `jitter_seed`. Can fail |
-| `Policy.delay(p, streak, draw) -> u64` | The wait after `streak` earlier crashes in a row |
+| `Policy.delay(p, streak, draw) -> Duration` | The wait after `streak` earlier crashes in a row |
 
 **`Restarts`** is the history that a policy is judged on. The actors keep their own. Use it to supervise something that is no actor:
 
@@ -44,14 +46,14 @@ All times are in nanoseconds. The comments in the source say more: `blood show l
 |---|---|
 | `Restarts.new()` | An empty history |
 | `Restarts.allow(r, policy, now) -> bool` | Notes a crash and says whether a restart is allowed |
-| `Restarts.crash(r, policy, now) -> Option<u64>` | The same with the wait before the restart. `.None`: give up |
+| `Restarts.crash(r, policy, now) -> Option<Duration>` | The same with the wait before the restart. `.None`: give up |
 | `Restarts.total(r) -> u64` | How many restarts were allowed so far |
 
 ## Asking
 
 | Call | What it does |
 |---|---|
-| `ask(mailbox, timeout_ns, make) -> Result<R, AskError<M>>` | Sends the message `make` builds around the reply handle, and waits for the answer |
+| `ask(mailbox, timeout, make) -> Result<R, AskError<M>>` | Sends the message `make` builds around the reply handle, and waits for the answer |
 | `answer(to, value)` | Answers, and uses the handle up |
 
 **`AskError`**: `Full { msg }` and `Undelivered { msg }` mean that the actor never saw the question. `NoReply` means that the handle was released. `Timeout` means that the outcome is unknown.
@@ -61,7 +63,7 @@ All times are in nanoseconds. The comments in the source say more: `blood show l
 | Call | What it does |
 |---|---|
 | `Timers.new()` | Makes timers for one `run_timed` actor |
-| `Timers.after(t, delay_ns, msg)` | Sends the actor `msg` after the delay. Only that actor should call it |
+| `Timers.after(t, delay, msg)` | Sends the actor `msg` after the delay. Only that actor should call it |
 | `Timers.into_vec(t) -> Vec<M>` | What never fired, soonest first |
 
 **`TimerDriver`** serves many timers by key on one thread. When one is due, it sends a message to a channel, such as an actor's mailbox. Any task may arm and cancel.
@@ -70,8 +72,8 @@ All times are in nanoseconds. The comments in the source say more: `blood show l
 |---|---|
 | `TimerDriver.new(orders)` | No timers. Up to `orders` requests may wait for the driver |
 | `TimerDriver.run(t, destination, refused, wrap) -> TimerReport` | Serves the timers. Call it once, in a `fork`. `wrap` turns a `Fired` into the destination's kind of message |
-| `TimerDriver.after(t, key, delay_ns, msg) -> Option<u64>` | Arms `key` once, and replaces its timer if it has one. Gives the generation, or `.None` if the driver has ended |
-| `TimerDriver.every(t, key, period_ns, repeat, msg) -> Option<u64>` | The same, again and again. The period must not be 0 |
+| `TimerDriver.after(t, key, delay, msg) -> Option<u64>` | Arms `key` once, and replaces its timer if it has one. Gives the generation, or `.None` if the driver has ended |
+| `TimerDriver.every(t, key, period, repeat, msg) -> Option<u64>` | The same, again and again. The period must be longer than 0 |
 | `TimerDriver.cancel(t, key) -> bool` | Forgets the timer, if there is one. `false` if the driver has ended |
 | `TimerDriver.close(t)` | Ends the driver. What is still armed does not fire |
 | `TimerDriver.release(t)` | Frees it afterwards |
@@ -84,7 +86,7 @@ The driver never waits for the destination. A message for which there is no room
 
 **`Fired`** has `key`, `generation`, `due`, `missed` and `msg`. `missed` counts the ticks of a fixed rate that were left out. **A message may already be queued when its timer is cancelled or replaced**, so compare `generation` with that of your last arming.
 
-**`KeyedTimers`** is the same without the task, for a loop of your own. It has no clock: you say what time it is, and take the messages out.
+**`KeyedTimers`** is the same without the task, for a loop of your own. It has no clock: you say what time it is, and take the messages out. Its lengths of time are nanoseconds too, as they are added to `now`.
 
 | Call | What it does |
 |---|---|
@@ -102,19 +104,19 @@ The driver never waits for the destination. A message for which there is no room
 |---|---|
 | `Group.new(strategy, policy, children)` | A group with children numbered from 0 |
 | `Group.run(g, child, mailbox, init, receive)` | `run` as a child |
-| `Group.run_timed(g, child, mailbox, timers, idle_ns, init, receive, idle)` | `run_timed` as a child |
+| `Group.run_timed(g, child, mailbox, timers, idle_after, init, receive, idle)` | `run_timed` as a child |
 | `Group.run_group(g, child, strategy, policy, children, body)` | A whole group as a child. `body` starts its children, and is called again for each restart |
 | `Group.run_pool(g, child, pool, workers, init, receive)` | A whole pool as a child, on `workers` threads |
 | `Group.shutdown(g)` | Ends all children, last one first. Returns at once |
 | `Group.restart(g, child) -> bool` | Fresh state for a child, and for those the strategy names |
 | `Group.stop(g, child) -> bool` | Ends one child alone |
-| `Group.busy(g, at_least_ns) -> Vec<Busy>` | Who has been at work for that long, longest first |
+| `Group.busy(g, at_least) -> Vec<Busy>` | Who has been at work for that long, longest first |
 | `Group.next_crash(g) -> Option<Crash>` | The oldest crash nobody has looked at |
 | `Group.release(g)` | Ends the group once all children have ended |
 
 **`Strategy`**: `OneForOne`, `OneForAll` or `RestForOne`.
 
-**`Busy`** has `path` and `for_ns`. **`Crash`** has `seq`, `path`, `at_ns`, `reason` and `verdict`. **`Verdict`** is `Restarted { wait_ns }`, `GaveUp` or `Ended` (it was about to end anyway).
+**`Busy`** has `path` and `busy_for`. **`Crash`** has `seq`, `path`, `at_ns`, `reason` and `verdict`. **`Verdict`** is `Restarted { wait }`, `GaveUp` or `Ended` (it was about to end anyway).
 
 `restart` and `stop` return `false`, and do nothing, if the child is not running or the group is shutting down. `restart` also does if the child was stopped.
 
@@ -126,8 +128,8 @@ The driver never waits for the destination. A message for which there is no room
 | `Pool.work(p, init, receive)` | Makes the calling thread a worker. Both functions also get the actor's number |
 | `Pool.send(p, to, msg)` | Sends, and waits for room |
 | `Pool.try_send(p, to, msg)` | Sends without waiting. This one is safe in a handler |
-| `Pool.ask(p, to, timeout_ns, make)` | `ask` for a pool actor |
-| `Pool.send_after(p, to, delay_ns, msg)` | Sends after a delay |
+| `Pool.ask(p, to, timeout, make)` | `ask` for a pool actor |
+| `Pool.send_after(p, to, delay, msg)` | Sends after a delay |
 | `Pool.restart(p, actor) -> bool` | Fresh state for one actor, also if it has ended. `false` if the pool is closing |
 | `Pool.stop(p, actor) -> bool` | Ends one actor. `false` if it has ended or was stopped |
 | `Pool.next_crash(p) -> Option<Crash>` | As for groups. In a group, ask the group instead |

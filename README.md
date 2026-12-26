@@ -28,7 +28,7 @@ With Blood 0.0.23, in your project:
 blood pkg add https://github.com/aoprisan/leikari.git --name=leikari --tag=v0.1.0 --caps Clock,Random,Scheduler
 ```
 
-`--caps` lists what leikari may use: the clock, random numbers for jitter, and threads. Blood refuses to add it without them.
+It brings [sponn](https://github.com/aoprisan/spoon) along, a small package for durations that needs no capabilities. `--caps` lists what leikari may use: the clock, random numbers for jitter, and threads. Blood refuses to add it without them.
 
 ## Learn it
 

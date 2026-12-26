@@ -28,6 +28,7 @@ Typed mailboxes, request/reply, restart policies and supervision. An actor is on
 - The caller owns the mailbox. Undelivered messages stay there for the caller to drain.
 - Mailboxes are bounded by default in every example.
 - Supervision covers typed failures (`Step.Crash`) and scope cancellation. **A trap aborts the process and skips `defer`**, so never document or imply recovery from traps.
+- Lengths of time are `std.time.Duration` in public calls and nanoseconds inside. Only `durations.blood`, and the contract of `TimerDriver.every`, convert them, with sponn. Points in time and all of `KeyedTimers` are `u64` nanoseconds (ADR 22).
 - Restart decisions are pure (`Restarts.allow`) and take the time as an argument.
 - Reply handles are linear. Forgetting to answer an `ask` must stay a compile error.
 - A timed-out `ask` has an unknown outcome. Never retry it inside the library.
@@ -55,6 +56,8 @@ Those with a small example were retried on 0.0.23.
 - A `fork` inside a `for` loop uses up a closure parameter of the same function, and only `blood build` or `test` says so (`UseUninit`): `fn f(w: || -> ()) .. { scope { for _ in 0..2 { v.push_linear(fork { 1 }) }; w(); .. } }`. One `fork` without a loop is fine. `examples/sandpile.blood` paints from a task of its own instead.
 - `for x in move xs` over an array literal only lends `x`, so a linear element cannot be consumed (`view_escapes`). Declare it as a `Vec`: `let xs: Vec<std.sync.Channel<M>> = [..]`.
 - `dbg` in a test makes `blood test` run it natively, also one with `Tasks.Deterministic`. Tasks run inline there, so it can hang until the 30 s limit. Take the `dbg` out, or use `--engine vm`.
+- A `requires` may only call functions that surely return, and a conversion from `i64` to `u64` is not one: `requires d.to_u64() > 0` is `totality_violation`, also through a function. Compare the `i64`.
+- A call that can fail is refused (`linear_not_consumed`) while a linear value is alive: `let ch = Channel.new..; let d = sponn.seconds(5)?`. Make such durations first, or as a `const` with `std.time.seconds`.
 
 ## Syntax that is easy to get wrong
 

@@ -1,8 +1,6 @@
 /// Tutorial 7: a thousand actors on four threads.
 namespace leikari_examples.tutorial.pools
 
-const MS: u64 = 1000000
-
 @derive(Copy, Show)
 enum Msg { Add(u64), Boom }
 
@@ -31,7 +29,7 @@ pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
             let _ = pool.send(7, .Boom)
             loop {
                 if pool.next_crash() is .Some(c) { say("actor ${c.path}: ${c.verdict}"); break }
-                std.sys.Clock.sleep(std.time.nanos(MS))
+                std.sys.Clock.sleep(std.time.millis(1))
                 continue()
             }
             let _ = pool.restart(7)

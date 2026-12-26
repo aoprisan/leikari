@@ -42,11 +42,11 @@ fn seen(move r: Result<u64, leikari.AskError<Req>>) -> Seen {
 }
 
 fn get(mailbox: std.sync.Channel<Req>, timeout_ns: u64) -> Seen {
-    seen(leikari.ask(mailbox, timeout_ns, { (move to: std.sync.Sink<u64>) -> Req => Req.Get { to: move to } }))
+    seen(leikari.ask(mailbox, std.time.nanos(timeout_ns), { (move to: std.sync.Sink<u64>) -> Req => Req.Get { to: move to } }))
 }
 
 fn slow(mailbox: std.sync.Channel<Req>, timeout_ns: u64, ns: u64) -> Seen {
-    seen(leikari.ask(mailbox, timeout_ns, { (move to: std.sync.Sink<u64>) -> Req => Req.Slow { ns, to: move to } }))
+    seen(leikari.ask(mailbox, std.time.nanos(timeout_ns), { (move to: std.sync.Sink<u64>) -> Req => Req.Slow { ns, to: move to } }))
 }
 
 @tag("vm")

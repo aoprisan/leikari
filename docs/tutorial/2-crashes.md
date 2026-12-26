@@ -20,15 +20,15 @@ stateDiagram-v2
 ## The policy
 
 ```blood
-    let policy: leikari.Policy = .{ max_restarts: 2, window_ns: 5000 * MS, backoff_ns: 20 * MS, max_backoff_ns: 1000 * MS }
+    let policy: leikari.Policy = .{ max_restarts: 2, window: std.time.seconds(5), backoff: std.time.millis(20), max_backoff: std.time.seconds(1) }
 ```
 
 | Field | Meaning | Default |
 |---|---|---|
 | `max_restarts` | How many restarts are allowed within the window | 3 |
-| `window_ns` | The window, which slides along | 5 s |
-| `backoff_ns` | The wait before the first restart. It doubles with each crash in a row | 0 |
-| `max_backoff_ns` | Where the doubling ends. 0 means that every wait is the same | 0 |
+| `window` | The window, which slides along | 5 s |
+| `backoff` | The wait before the first restart. It doubles with each crash in a row | 0 |
+| `max_backoff` | Where the doubling ends. 0 means that every wait is the same | 0 |
 | `jitter_seed` | Spreads the waits, so that actors that crashed together do not come back together. Get one with `policy.jittered()` | none |
 
 After a whole window without a crash, the wait starts small again.

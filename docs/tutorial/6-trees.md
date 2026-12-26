@@ -42,9 +42,9 @@ blood run leikari_examples.tutorial.trees.main
 
 ```text
 crash at [1, 0]: sensor lost, Verdict.GaveUp
-crash at [1]: sensor lost, Verdict.Restarted { wait_ns: 0 }
+crash at [1]: sensor lost, Verdict.Restarted { wait: Duration { ns: 0 } }
 crash at [1, 0]: sensor lost, Verdict.GaveUp
-crash at [1]: sensor lost, Verdict.Restarted { wait_ns: 0 }
+crash at [1]: sensor lost, Verdict.Restarted { wait: Duration { ns: 0 } }
 store: Exit.Shutdown { restarts: 0 }
 line:  Exit.Shutdown { restarts: 2 }, started 3 times
 ```

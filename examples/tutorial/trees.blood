@@ -1,8 +1,6 @@
 /// Tutorial 6: a group inside a group.
 namespace leikari_examples.tutorial.trees
 
-const MS: u64 = 1000000
-
 @derive(Copy)
 enum Msg { Work, Boom }
 
@@ -18,7 +16,7 @@ fn child(g: leikari.Group, number: u64, mailbox: std.sync.Channel<Msg>) -> leika
 fn report(g: leikari.Group) needs { std.sys.Clock, std.sys.Stdio } {
     loop {
         if g.next_crash() is .Some(c) { say("crash at ${c.path}: ${c.reason}, ${c.verdict}"); return }
-        std.sys.Clock.sleep(std.time.nanos(MS))
+        std.sys.Clock.sleep(std.time.millis(1))
         continue()
     }
 }

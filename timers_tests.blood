@@ -10,19 +10,19 @@ fn watch(
     mailbox: std.sync.Channel<Msg>,
     timers: leikari.Timers<Msg>,
     policy: leikari.Policy,
-    idle_ns: Option<u64>,
+    idle_after: Option<std.time.Duration>,
 ) -> (leikari.Exit, Vec<(u64, u64)>) needs { std.sys.Clock } {
     let log: Vec<(u64, u64)> = []
     let idles: Vec<u64> = []
-    let exit = leikari.run_timed(mailbox, timers, policy, idle_ns, { => () },
+    let exit = leikari.run_timed(mailbox, timers, policy, idle_after, { => () },
         { (mut _s: (), move m: Msg) -> leikari.Step =>
             let at = std.sys.Clock.now() / MS
             match m {
                 .Note(n) => { log.push((at, n)); leikari.Step.Continue },
-                .Arm { ns, note } => { timers.after(ns, .Note(note)); leikari.Step.Continue },
+                .Arm { ns, note } => { timers.after(std.time.nanos(ns), .Note(note)); leikari.Step.Continue },
                 .Tick { left } => {
                     log.push((at, left))
-                    if left > 0 { timers.after(10 * MS, .Tick { left: left - 1 }) }
+                    if left > 0 { timers.after(std.time.millis(10), .Tick { left: left - 1 }) }
                     leikari.Step.Continue
                 },
                 .Boom => leikari.Step.Crash { reason: "boom" },
@@ -69,7 +69,7 @@ test "a message to self can repeat, and survives a crash in between" (seed: u64)
         let timers = leikari.Timers.new<Msg>()
         let _ = mailbox.send(.Tick { left: 3 })
         let (exit, log) = scope {
-            let actor = fork { watch(mailbox, timers, .{ backoff_ns: 2 * MS }, .None) }
+            let actor = fork { watch(mailbox, timers, .{ backoff: std.time.millis(2) }, .None) }
             std.sys.Clock.sleep(std.time.nanos(15 * MS))
             let _ = mailbox.send(.Boom)
             std.sys.Clock.sleep(std.time.nanos(50 * MS))
@@ -91,7 +91,7 @@ test "idle fires after silence, and both messages and timers reset it" (seed: u6
         let timers = leikari.Timers.new<Msg>()
         let _ = mailbox.send(.Arm { ns: 8 * MS, note: 1 })
         let (exit, log) = scope {
-            let actor = fork { watch(mailbox, timers, .{}, .Some(10 * MS)) }
+            let actor = fork { watch(mailbox, timers, .{}, .Some(std.time.millis(10))) }
             std.sys.Clock.sleep(std.time.nanos(15 * MS))
             let _ = mailbox.send(.Note(2))
             std.tasks.Task.join_ok(move actor)
@@ -111,14 +111,14 @@ test "a timer that is always due does not starve the mailbox" (seed: u64) {
         let timers = leikari.Timers.new<Msg>()
         for n in 1..=5 { let _ = mailbox.send(.Note(n)) }
         let _ = mailbox.send(.Quit)
-        timers.after(0, .Boom)
+        timers.after(std.time.nanos(0), .Boom)
         let spins: u64 = 0
         let exit = leikari.run_timed(mailbox, timers, .{}, .None, { => () },
             { (mut _s: (), move m: Msg) -> leikari.Step =>
                 match m {
                     .Boom => {
                         spins = spins + 1
-                        timers.after(0, .Boom)
+                        timers.after(std.time.nanos(0), .Boom)
                         // Ends a starved actor, so that the test fails instead of running forever.
                         if spins > 20 { leikari.Step.Stop } else { leikari.Step.Continue }
                     },
@@ -142,7 +142,7 @@ test "restarts wait longer each time, on the actor's clock" (seed: u64) {
         for _ in 0..4 { let _ = mailbox.send(.Boom) }
         std.sync.Channel.close(mailbox)
         let starts: Vec<u64> = []
-        let policy: leikari.Policy = .{ max_restarts: 9, window_ns: 1000 * MS, backoff_ns: 10 * MS, max_backoff_ns: 35 * MS }
+        let policy: leikari.Policy = .{ max_restarts: 9, window: std.time.seconds(1), backoff: std.time.millis(10), max_backoff: std.time.millis(35) }
         let exit = leikari.run(mailbox, policy, { => starts.push(std.sys.Clock.now() / MS) },
             { (mut _s: (), move _m: Msg) -> leikari.Step => leikari.Step.Crash { reason: "boom" } })
         std.sync.Channel.release(move mailbox)
@@ -157,7 +157,7 @@ test "on real threads: a timer never fires early" {
         let mailbox = std.sync.Channel.new<Msg>(1)
         let timers = leikari.Timers.new<Msg>()
         let from = std.sys.Clock.now()
-        timers.after(20 * MS, .Quit)
+        timers.after(std.time.millis(20), .Quit)
         let (exit, _) = watch(mailbox, timers, .{}, .None)
         std.sync.Channel.release(move mailbox)
         assert leikari.Timers.into_vec(move timers).is_empty()

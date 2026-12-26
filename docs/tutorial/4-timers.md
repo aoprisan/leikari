@@ -8,7 +8,7 @@ flowchart LR
     M[(Mailbox)] --> N{Next}
     T[(Timers)] -- when due --> N
     N -- message --> H[Handler]
-    N -- nothing for idle_ns --> I[Idle call]
+    N -- nothing for idle_after --> I[Idle call]
     H -- timers.after --> T
 ```
 
@@ -18,12 +18,12 @@ flowchart LR
                     { (mut ticks: u64, move _m: Msg) -> leikari.Step =>
                         ticks = ticks + 1
                         say("tick $ticks")
-                        if ticks < 3 { timers.after(20 * MS, .Tick) }
+                        if ticks < 3 { timers.after(std.time.millis(20), .Tick) }
                         leikari.Step.Continue
                     },
 ```
 
-The first tick is set before the actor starts, with `timers.after(0, .Tick)`.
+The first tick is set before the actor starts, with `timers.after(std.time.nanos(0), .Tick)`.
 
 ## Nothing to do
 
@@ -34,7 +34,7 @@ The first tick is set before the actor starts, with `timers.after(0, .Tick)`.
                     })
 ```
 
-This runs after 200 ms without a message or a timer, because the program passes `.Some(200 * MS)`. With `.None` it never runs.
+This runs after 200 ms without a message or a timer, because the program passes `.Some(std.time.millis(200))`. With `.None` it never runs.
 
 ## What happens
 

@@ -3,8 +3,8 @@ namespace leikari
 /// What followed a crash.
 @derive(Copy, Eq, Show)
 pub enum Verdict {
-    /// The actor starts over once `wait_ns` have passed, unless a shutdown or cancellation comes first.
-    Restarted { wait_ns: u64 },
+    /// The actor starts over once `wait` has passed, unless a shutdown or cancellation comes first.
+    Restarted { wait: std.time.Duration },
     /// One crash more than the policy allows.
     GaveUp,
     /// The group was shutting down already, so the actor just ended.

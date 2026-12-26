@@ -41,7 +41,7 @@ fn counter(mailbox: std.sync.Channel<Req>, trace: std.sync.Channel<u64>) -> leik
 
 /// The bug: another client can write between this one's read and its write.
 fn racy_bump(mailbox: std.sync.Channel<Req>) {
-    match move leikari.ask(mailbox, 1000000000, { (move to: std.sync.Sink<u64>) -> Req => Req.Get { to: move to } }) {
+    match move leikari.ask(mailbox, std.time.seconds(1), { (move to: std.sync.Sink<u64>) -> Req => Req.Get { to: move to } }) {
         .Ok(n) => post(mailbox, .Set(n + 1)),
         .Err(.Undelivered { msg } | .Full { msg }) => dispose(move msg),
         .Err(.NoReply | .Timeout) => {},

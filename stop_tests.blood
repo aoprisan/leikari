@@ -39,7 +39,7 @@ fn stop_the_first() needs { std.sys.Clock, std.tasks.Tasks } {
         let _ = b.send(.Add(5))
         handled(log, 1)
         // Only child 0 is ever at it for this long.
-        while g.busy(5 * MS).is_empty() { nap(1) }
+        while g.busy(std.time.millis(5)).is_empty() { nap(1) }
         assert g.stop(0)
         assert g.stop(0)
         // Nobody ever sat there.
@@ -79,7 +79,7 @@ test "on real threads: one child ends after the message in hand and the rest go 
 test "a child that waits out a backoff or crashes after the request ends too" (seed: u64) {
     std.tasks.fiber_seed(seed)
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let g = leikari.Group.new(.OneForOne, .{ backoff_ns: 1000 * MS }, 2)
+        let g = leikari.Group.new(.OneForOne, .{ backoff: std.time.seconds(1) }, 2)
         let a = std.sync.Channel.new<Msg>(4)
         let b = std.sync.Channel.new<Msg>(4)
         let log = std.sync.Channel.new<u64>(0)
@@ -101,7 +101,7 @@ test "a child that waits out a backoff or crashes after the request ends too" (s
         assert std.sys.Clock.now() - from < 100 * MS
         assert x == shut(0) && y == shut(0)
         // The first crash was granted its restart, the second was not.
-        assert g.next_crash() is .Some(first) && first.verdict == .Restarted { wait_ns: 1000 * MS }
+        assert g.next_crash() is .Some(first) && first.verdict == .Restarted { wait: std.time.seconds(1) }
         assert g.next_crash() is .Some(second) && second.verdict == .Ended
         leikari.Group.release(move g)
         std.sync.Channel.release(move a)

@@ -104,7 +104,7 @@ fn topple(pool: leikari.Pool<Cell, Msg>, t: Table, at: u64, mut c: Cell, m: Msg,
     if kept && !c.waiting {
         c.waiting = true
         let _ = t.moving.fetch_add(1, .SeqCst)
-        pool.send_after(at, MS, .Again)
+        pool.send_after(at, std.time.millis(1), .Again)
     }
     let seen = t.seen.view_linear()
     write(seen[at], c.sand)
@@ -135,7 +135,7 @@ fn pour(t: Table, grains: u64, spoon: u64, pause: u64, lossy: bool) needs { std.
             let _ = pool.send(t.side * t.side / 2, .Sand { grains: some })
             if pause > 0 { std.sys.Clock.sleep(std.time.nanos(pause)) }
         }
-        while t.moving.load(.SeqCst) > 0 { std.sys.Clock.sleep(std.time.nanos(MS)) }
+        while t.moving.load(.SeqCst) > 0 { std.sys.Clock.sleep(std.time.millis(1)) }
         pool.close()
         for w in move workers { std.tasks.Task.join_ok(move w) }
     }
@@ -190,7 +190,7 @@ fn paint(side: u64, sand: Vec<u64>) -> str {
 fn watch(t: Table, done: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Stdio } {
     while !done.load(.SeqCst) {
         say("\x1b[H${paint(t.side, t.picture())}${t.side * t.side} actors on $WORKERS threads, ${t.moving.load(.Relaxed)} messages on their way\x1b[K\n")
-        std.sys.Clock.sleep(std.time.nanos(60 * MS))
+        std.sys.Clock.sleep(std.time.millis(60))
     }
 }
 

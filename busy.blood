@@ -6,7 +6,7 @@ pub struct Busy {
     /// As in [[Crash]]: one number per level, and the actor's number last if it is in a pool.
     pub path: Vec<u64>,
     /// For how long already, on the clock `Channel.recv_timeout` waits on.
-    pub for_ns: u64,
+    pub busy_for: std.time.Duration,
 }
 
 /// What one thread of a group is doing.
@@ -53,10 +53,10 @@ fn Office.busy(o: Office, now: u64, at_least_ns: u64) -> Vec<Busy> {
             if for_ns >= at_least_ns {
                 let path = d.path.clone()
                 if d.actor is .Some(actor) { path.push(actor) }
-                out.push(Busy { path: move path, for_ns })
+                out.push(Busy { path: move path, busy_for: std.time.nanos(for_ns) })
             }
         }
     }
-    out.sort_by { (a: Busy, b: Busy) -> std.Ordering => b.for_ns.cmp(a.for_ns) }
+    out.sort_by { (a: Busy, b: Busy) -> std.Ordering => b.busy_for.cmp(a.busy_for) }
     out
 }

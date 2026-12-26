@@ -5,8 +5,6 @@
 /// a little longer each time, and starts over with a fresh connection. `store` never notices.
 namespace leikari_examples.device
 
-const MS: u64 = 1000000
-
 enum StoreMsg { Reading(u64), Last { to: std.sync.Sink<u64> } }
 
 @derive(Copy)
@@ -53,7 +51,7 @@ fn run_device(
         },
         { (mut c: Connection, move _m: DeviceMsg) -> leikari.Step =>
             // Set the next poll first: a crash below must not end the polling.
-            timers.after(50 * MS, .Poll)
+            timers.after(std.time.millis(50), .Poll)
             tick = tick + 1
             let .Some(v) = c.read(tick) else {
                 say("device: connection lost, starting over")
@@ -71,7 +69,7 @@ fn run_device(
 }
 
 fn last_reading(store: std.sync.Channel<StoreMsg>) -> Option<u64> {
-    match move leikari.ask(store, 1000 * MS, { (move to: std.sync.Sink<u64>) -> StoreMsg => StoreMsg.Last { to: move to } }) {
+    match move leikari.ask(store, std.time.seconds(1), { (move to: std.sync.Sink<u64>) -> StoreMsg => StoreMsg.Last { to: move to } }) {
         .Ok(v) => .Some(v),
         .Err(.Undelivered { msg } | .Full { msg }) => { drop_unread(move msg); .None },
         .Err(.NoReply | .Timeout) => .None,
@@ -80,17 +78,17 @@ fn last_reading(store: std.sync.Channel<StoreMsg>) -> Option<u64> {
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     provide { std.tasks.PoolTasks } {
-        let policy: leikari.Policy = .{ max_restarts: 5, window_ns: 10000 * MS, backoff_ns: 40 * MS, max_backoff_ns: 1000 * MS }
+        let policy: leikari.Policy = .{ max_restarts: 5, window: std.time.seconds(10), backoff: std.time.millis(40), max_backoff: std.time.seconds(1) }
         let policy = policy.jittered() ?? policy
         let group = leikari.Group.new(.OneForOne, policy, 2)
         let store = std.sync.Channel.new<StoreMsg>(8)
         let device = std.sync.Channel.new<DeviceMsg>(1)
         let timers = leikari.Timers.new<DeviceMsg>()
-        timers.after(0, .Poll)
+        timers.after(std.time.nanos(0), .Poll)
         let (last, a, b) = scope {
             let a = fork { run_store(group, store) }
             let b = fork { run_device(group, device, timers, store) }
-            std.sys.Clock.sleep(std.time.nanos(800 * MS))
+            std.sys.Clock.sleep(std.time.millis(800))
             let last = last_reading(store)
             // The device goes first, then the store it depends on.
             group.shutdown()

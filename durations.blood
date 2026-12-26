@@ -1,0 +1,8 @@
+/// Lengths of time are `std.time.Duration` for the caller, and nanoseconds inside. This is the only
+/// file that turns one into the other. Points in time are readings of a clock, in nanoseconds.
+namespace leikari
+
+/// `d` in nanoseconds. A negative one counts as 0: what is overdue is due now.
+fn ns_of(d: std.time.Duration) -> u64 { if sponn.is_negative(d) { 0 } else { sponn.to_nanos(d).to_u64() } }
+
+fn ns_of_some(d: Option<std.time.Duration>) -> Option<u64> { match d { .Some(d) => .Some(ns_of(d)), .None => .None } }

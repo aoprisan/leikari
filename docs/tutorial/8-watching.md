@@ -17,8 +17,8 @@ flowchart LR
 A handler that never returns is not a crash. Nothing restarts it, and a shutdown waits for it. A thread cannot be ended safely from outside, so all the group can do is tell you:
 
 ```blood
-            while g.busy(100 * MS).is_empty() { nap(5) }
-            for b in g.busy(100 * MS) { say("stuck: ${b.path}") }
+            while g.busy(std.time.millis(100)).is_empty() { nap(5) }
+            for b in g.busy(std.time.millis(100)) { say("stuck: ${b.path}") }
 ```
 
 What to do is up to you: raise an alarm, close the device the handler waits for, or end the process.

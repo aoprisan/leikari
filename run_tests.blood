@@ -41,7 +41,7 @@ test "on real threads: cancelling the scope ends an actor that waits or backs of
         let from = std.sys.Clock.now()
         let (a, b) = scope {
             let a = fork { count(idle, .{}) }
-            let b = fork { count(backing_off, .{ backoff_ns: 3600000000000 }) }
+            let b = fork { count(backing_off, .{ backoff: std.time.seconds(3600) }) }
             std.sys.Clock.sleep(std.time.nanos(30000000))
             std.tasks.CancelToken.cancel(std.tasks.scope_token())
             (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b))

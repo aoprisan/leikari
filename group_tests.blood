@@ -577,14 +577,14 @@ test "a child that ends by itself is not restarted and does not hold up a shutdo
 test "a shutdown cuts a long backoff short, and timers stay with the caller" (seed: u64) {
     std.tasks.fiber_seed(seed)
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let g = leikari.Group.new(.OneForOne, .{ backoff_ns: 3600000 * MS }, 1)
+        let g = leikari.Group.new(.OneForOne, .{ backoff: std.time.seconds(3600) }, 1)
         let mailbox = std.sync.Channel.new<Msg>(8)
         let timers = leikari.Timers.new<Msg>()
         let exit = scope {
             let actor = fork {
                 g.run_timed(0, mailbox, timers, .None, { => () },
                     { (mut _s: (), move m: Msg) -> leikari.Step =>
-                        if m is .Add(k) { timers.after(k * MS, .Boom) }
+                        if m is .Add(k) { timers.after(std.time.nanos(k * MS), .Boom) }
                         if m is .Boom { leikari.Step.Crash { reason: "boom" } } else { leikari.Step.Continue }
                     },
                     { (mut _s: ()) -> leikari.Step => leikari.Step.Continue })

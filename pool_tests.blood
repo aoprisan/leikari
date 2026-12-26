@@ -220,7 +220,7 @@ test "an actor that ends keeps its unread mail, and the others go on" (seed: u64
 test "an actor that backs off does not hold the only worker" (seed: u64) {
     std.tasks.fiber_seed(seed)
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let p = leikari.Pool.new<bool, Msg>(2, 8, 1, .{ backoff_ns: 40 * MS })
+        let p = leikari.Pool.new<bool, Msg>(2, 8, 1, .{ backoff: std.time.millis(40) })
         let at = std.sync.Channel.new<(u64, u64)>(0)
         for m in [Msg.Boom, .Add(1)] { assert p.try_send(0, m) is .Ok(_) }
         assert p.try_send(1, .Add(1)) is .Ok(_)
@@ -313,7 +313,7 @@ test "on real threads: a message sent while its actor goes idle is not forgotten
 @timeout(ms: 20000)
 test "on real threads: cancelling the scope ends the workers and keeps the mail" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
-        let p = leikari.Pool.new<u64, Msg>(1, 8, 1, .{ backoff_ns: 3600000 * MS })
+        let p = leikari.Pool.new<u64, Msg>(1, 8, 1, .{ backoff: std.time.seconds(3600) })
         let log = std.sync.Channel.new<u64>(0)
         for m in [Msg.Boom, .Add(1)] { assert p.try_send(0, m) is .Ok(_) }
         scope {

@@ -1,6 +1,14 @@
 Lock {
   deps: [
     LockedDep {
+      name: "sponn"
+      url: "https://github.com/aoprisan/spoon.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "f6da102e2f7875f51ab60230778fd77af0f13051"
+      hash: "blake3:7616c4094d57eb6b70f3f31ec2ebf21694cacd4c29d227fbd292dbf2d7e50bee"
+    }
+    LockedDep {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

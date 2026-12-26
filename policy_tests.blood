@@ -49,13 +49,13 @@ fn ruling(m: Lifecycle, mut w: World, now: u64) -> bool {
     match m.mutant {
         .None | .Revives => w.history.allow(p, now),
         .ForgetsAfterStepBack => {
-            w.fake.retain { t => t <= now && now - t < p.window_ns }
+            w.fake.retain { t => t <= now && now - t < leikari.ns_of(p.window) }
             if w.fake.len() >= p.max_restarts { return false }
             w.fake.push(now)
             true
         },
         .OffByOne => {
-            w.fake.retain { t => now <= t || now - t < p.window_ns }
+            w.fake.retain { t => now <= t || now - t < leikari.ns_of(p.window) }
             if w.fake.len() > p.max_restarts { return false }
             w.fake.push(now)
             true
@@ -103,7 +103,7 @@ impl verify.Model<World, Act> for Lifecycle {
     }
     fn check(m: Self, w: World, mut broken: Vec<verify.FailureId>) {
         for from in w.granted {
-            let inside = w.granted.count { t => t >= from && t - from < m.policy.window_ns }
+            let inside = w.granted.count { t => t >= from && t - from < leikari.ns_of(m.policy.window) }
             if inside > m.policy.max_restarts {
                 broken.push(verify.FailureId.invariant("restart", .Custom("too many in a window")))
                 break
@@ -122,7 +122,7 @@ impl verify.Named<Act> for Lifecycle {
 }
 
 fn explore(mutant: Mutant, max_restarts: u64, window_ns: u64) -> verify.Proof<Act> {
-    verify.spec<Lifecycle, World, Act>(Lifecycle { policy: .{ max_restarts, window_ns }, mutant })
+    verify.spec<Lifecycle, World, Act>(Lifecycle { policy: .{ max_restarts, window: std.time.nanos(window_ns) }, mutant })
         .try_explore(.{ name: "restarts" }).verdict
 }
 
@@ -152,7 +152,7 @@ enum Cmd { Fine, Boom, Wait(u64) }
 
 test "run obeys Restarts over random scripts" {
     verify.property(seed: 23, trials: 300) { mut t =>
-        let p: leikari.Policy = .{ max_restarts: t.pick(4), window_ns: 1 + t.pick(20) }
+        let p: leikari.Policy = .{ max_restarts: t.pick(4), window: std.time.nanos(1 + t.pick(20)) }
         let script: Vec<Cmd> = []
         for _ in 0..25 {
             script.push(match t.pick(3) { 0 => Cmd.Fine, 1 => Cmd.Boom, _ => Cmd.Wait(t.pick(9)) })
@@ -189,38 +189,41 @@ test "run obeys Restarts over random scripts" {
     }
 }
 
+/// The longest `Duration`, about 292 years.
+const LONGEST: std.time.Duration = std.time.nanos(std.u64.MAX)
+
 test "backoff doubles up to its cap and no further" {
-    let p: leikari.Policy = .{ backoff_ns: 100, max_backoff_ns: 1000 }
-    assert [p.delay(0, 0), p.delay(1, 0), p.delay(2, 0), p.delay(3, 0)] == [100, 200, 400, 800]
-    assert p.delay(4, 0) == 1000 && p.delay(1000000, 0) == 1000
-    let flat: leikari.Policy = .{ backoff_ns: 100 }
-    assert flat.delay(0, 0) == 100 && flat.delay(9, 0) == 100
+    let p: leikari.Policy = .{ backoff: std.time.nanos(100), max_backoff: std.time.nanos(1000) }
+    assert [p.delay_ns(0, 0), p.delay_ns(1, 0), p.delay_ns(2, 0), p.delay_ns(3, 0)] == [100, 200, 400, 800]
+    assert p.delay_ns(4, 0) == 1000 && p.delay_ns(1000000, 0) == 1000
+    let flat: leikari.Policy = .{ backoff: std.time.nanos(100) }
+    assert flat.delay_ns(0, 0) == 100 && flat.delay_ns(9, 0) == 100
     let none: leikari.Policy = .{}
-    assert none.delay(9, 9) == 0
-    let huge: leikari.Policy = .{ backoff_ns: 1, max_backoff_ns: std.u64.MAX }
-    assert huge.delay(200, 0) == std.u64.MAX
+    assert none.delay_ns(9, 9) == 0
+    let huge: leikari.Policy = .{ backoff: std.time.nanos(1), max_backoff: LONGEST }
+    assert huge.delay(200, 0) == LONGEST
 }
 
 test "jitter keeps every wait in the upper half of its range and depends on the seed" {
     verify.property(seed: 5, trials: 500) { mut t =>
-        let plain: leikari.Policy = .{ backoff_ns: t.pick(1000), max_backoff_ns: t.pick(100000) }
+        let plain: leikari.Policy = .{ backoff: std.time.nanos(t.pick(1000)), max_backoff: std.time.nanos(t.pick(100000)) }
         let mixed = leikari.Policy { jitter_seed: .Some(t.draw<u64>()), ..plain }
         let streak = t.pick(12)
-        let full = plain.delay(streak, 0)
-        let got = mixed.delay(streak, t.draw<u64>())
+        let full = plain.delay_ns(streak, 0)
+        let got = mixed.delay_ns(streak, t.draw<u64>())
         got <= full && got >= full / 2
     }
-    let a: leikari.Policy = .{ backoff_ns: 1000000, jitter_seed: .Some(1) }
-    let b: leikari.Policy = .{ backoff_ns: 1000000, jitter_seed: .Some(2) }
-    assert a.delay(0, 1) != b.delay(0, 1)
-    assert a.delay(0, 1) != a.delay(0, 2)
-    let extreme: leikari.Policy = .{ backoff_ns: std.u64.MAX, jitter_seed: .Some(3) }
-    assert extreme.delay(0, 0) >= std.u64.MAX / 2
+    let a: leikari.Policy = .{ backoff: std.time.millis(1), jitter_seed: .Some(1) }
+    let b: leikari.Policy = .{ backoff: std.time.millis(1), jitter_seed: .Some(2) }
+    assert a.delay_ns(0, 1) != b.delay_ns(0, 1)
+    assert a.delay_ns(0, 1) != a.delay_ns(0, 2)
+    let extreme: leikari.Policy = .{ backoff: LONGEST, jitter_seed: .Some(3) }
+    assert extreme.delay_ns(0, 0) >= leikari.ns_of(LONGEST) / 2
 }
 
 test "jittered takes its seed from Random" {
     provide { std.sys.Random.Fixed } {
-        let p: leikari.Policy = .{ backoff_ns: 1000000, max_restarts: 9 }
+        let p: leikari.Policy = .{ backoff: std.time.millis(1), max_restarts: 9 }
         let mixed = p.jittered()?
         assert mixed.jitter_seed is .Some(_)
         assert mixed == p.jittered()?
@@ -229,12 +232,12 @@ test "jittered takes its seed from Random" {
 }
 
 test "the backoff starts over after a quiet window" {
-    let p: leikari.Policy = .{ max_restarts: 10, window_ns: 1000, backoff_ns: 100, max_backoff_ns: 800 }
+    let p: leikari.Policy = .{ max_restarts: 10, window: std.time.nanos(1000), backoff: std.time.nanos(100), max_backoff: std.time.nanos(800) }
     let r = leikari.Restarts.new()
-    assert r.crash(p, 0) == .Some(100)
+    assert r.crash(p, 0) == .Some(std.time.nanos(100))
     // Running again since 100.
-    assert r.crash(p, 150) == .Some(200)
+    assert r.crash(p, 150) == .Some(std.time.nanos(200))
     // Running again since 350, quiet for 999 and then for a full window.
-    assert r.crash(p, 1349) == .Some(400)
-    assert r.crash(p, 2749) == .Some(100)
+    assert r.crash(p, 1349) == .Some(std.time.nanos(400))
+    assert r.crash(p, 2749) == .Some(std.time.nanos(100))
 }

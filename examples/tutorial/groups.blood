@@ -1,8 +1,6 @@
 /// Tutorial 5: three children, one crash, three strategies.
 namespace leikari_examples.tutorial.groups
 
-const MS: u64 = 1000000
-
 enum Msg { Add, Boom, Get { to: std.sync.Sink<u64> } }
 
 fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
@@ -26,7 +24,7 @@ fn tell(mailbox: std.sync.Channel<Msg>, move m: Msg) {
 }
 
 fn get(mailbox: std.sync.Channel<Msg>) -> u64 {
-    match move leikari.ask(mailbox, 2000 * MS, { (move to: std.sync.Sink<u64>) -> Msg => Msg.Get { to: move to } }) {
+    match move leikari.ask(mailbox, std.time.seconds(2), { (move to: std.sync.Sink<u64>) -> Msg => Msg.Get { to: move to } }) {
         .Ok(n) => n,
         .Err(.Undelivered { msg } | .Full { msg }) => { drop_unread(move msg); 999 },
         .Err(.NoReply | .Timeout) => 999,
@@ -45,7 +43,7 @@ fn crash_the_middle(strategy: leikari.Strategy) needs { std.sys.Clock, std.sys.S
         let before: Vec<u64> = [get(boxes[0]), get(boxes[1]), get(boxes[2])]
         tell(boxes[1], .Boom)
         // Once the crash is in the log, everybody concerned starts over before the next message.
-        while g.next_crash() is .None { std.sys.Clock.sleep(std.time.nanos(MS)) }
+        while g.next_crash() is .None { std.sys.Clock.sleep(std.time.millis(1)) }
         let after: Vec<u64> = [get(boxes[0]), get(boxes[1]), get(boxes[2])]
         say("$strategy: $before, then $after")
         g.shutdown()

@@ -280,7 +280,7 @@ test "a closed pool is worked off, and its crashes are the group's to tell" (see
         let exit = pool_child(g, 3, p, 2, log)
         let .Some(first) = g.next_crash() else { assert false; return }
         let .Some(second) = g.next_crash() else { assert false; return }
-        assert first.path == [3, 5] && first.reason == "pool boom" && first.verdict == .Restarted { wait_ns: 0 }
+        assert first.path == [3, 5] && first.reason == "pool boom" && first.verdict == .Restarted { wait: std.time.nanos(0) }
         assert second.path == [3, 5] && second.verdict == .GaveUp
         assert g.next_crash() is .None
         assert p.next_crash() is .None

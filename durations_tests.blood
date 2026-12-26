@@ -1,0 +1,51 @@
+namespace leikari.durations_tests
+
+const EARLIER: std.time.Duration = std.time.millis(-5)
+
+test "a negative length of time counts as none" {
+    assert leikari.ns_of(EARLIER) == 0
+    assert leikari.ns_of(std.time.nanos(0)) == 0 && leikari.ns_of(std.time.nanos(1)) == 1
+    assert leikari.ns_of(std.time.nanos(std.u64.MAX)) == std.i64.MAX.to_u64()
+    let p: leikari.Policy = .{ backoff: EARLIER, max_backoff: EARLIER }
+    assert p.delay(3, 0) == std.time.nanos(0)
+    // As with a window of 0, no crash counts for long.
+    let r = leikari.Restarts.new()
+    let none: leikari.Policy = .{ max_restarts: 1, window: EARLIER }
+    assert r.allow(none, 1) && r.allow(none, 2)
+}
+
+@tag("vm")
+test "a negative delay is due at once, and a negative timeout waits for nothing" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let t = leikari.TimerDriver.new<u64, u64>(4)
+        let out = std.sync.Channel.new<leikari.Fired<u64, u64>>(4)
+        let refused = std.sync.Channel.new<leikari.Fired<u64, u64>>(4)
+        let mailbox = std.sync.Channel.new<std.sync.Sink<u64>>(1)
+        let (due, late) = scope {
+            let driver = fork {
+                let _ = t.run(out, refused, { (move f: leikari.Fired<u64, u64>) -> leikari.Fired<u64, u64> => f })
+            }
+            std.sys.Clock.sleep(std.time.millis(3))
+            let _ = t.after(1, EARLIER, 0)
+            std.sys.Clock.sleep(std.time.millis(1))
+            let late = match move leikari.ask(mailbox, EARLIER, { (move to: std.sync.Sink<u64>) -> std.sync.Sink<u64> => to }) {
+                .Ok(_) => false,
+                .Err(why) => match move why {
+                    .Timeout => std.sys.Clock.now() == 4000000,
+                    .NoReply => false,
+                    .Full { msg } | .Undelivered { msg } => { std.sync.Sink.release(move msg); false },
+                },
+            }
+            t.close()
+            std.tasks.Task.join_ok(move driver)
+            let due = match move out.try_recv() { .Ok(f) => f.due, .Err(_) => 0 }
+            (due, late)
+        }
+        leikari.TimerDriver.release(move t)
+        std.sync.Channel.release(move out)
+        std.sync.Channel.release(move refused)
+        std.sync.Channel.close_drain(move mailbox) { move to => std.sync.Sink.release(move to) }
+        assert due == 3000000 && late
+    }
+}

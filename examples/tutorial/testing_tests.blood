@@ -15,7 +15,7 @@ test "a crash loses the total, and the backoff is on the simulated clock" (seed:
         let from = std.sys.Clock.now()
         let exit = scope {
             let actor = fork {
-                leikari.run(mailbox, .{ backoff_ns: 60000 * MS }, { => 0u64 }, { (mut n: u64, move m: Msg) -> leikari.Step =>
+                leikari.run(mailbox, .{ backoff: std.time.seconds(60) }, { => 0u64 }, { (mut n: u64, move m: Msg) -> leikari.Step =>
                     match m {
                         .Add(k) => { n = n + k; let _ = totals.send(n); leikari.Step.Continue },
                         .Boom => leikari.Step.Crash { reason: "boom" },

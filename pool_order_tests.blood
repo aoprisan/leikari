@@ -313,7 +313,7 @@ test "an actor that gave up starts over with its mail, its timers and a clean hi
             let w2 = fork { work(p, log) }
             for m in [Msg.Add(5), .Boom, .Boom, .Add(1), .Add(2)] { assert p.try_send(0, m) is .Ok(_) }
             // Due after the actor has given up.
-            p.send_after(0, 20 * MS, .Add(10))
+            p.send_after(0, std.time.millis(20), .Add(10))
             nap(40)
             assert p.try_send(0, .Add(9)) is .Err(.Closed { .. })
             assert !p.stop(0)
@@ -375,7 +375,7 @@ test "a running actor starts over between two messages, and what is sent after m
 test "a stopped actor finishes its message, keeps its mail and refuses more, and the others go on" (seed: u64) {
     std.tasks.fiber_seed(seed)
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let p = leikari.Pool.new<u64, Msg>(4, 2, 4, .{ backoff_ns: 500 * MS })
+        let p = leikari.Pool.new<u64, Msg>(4, 2, 4, .{ backoff: std.time.millis(500) })
         let log = std.sync.Channel.new<u64>(0)
         let from = std.sys.Clock.now()
         scope {
@@ -388,7 +388,7 @@ test "a stopped actor finishes its message, keeps its mail and refuses more, and
             let blocked = fork { assert p.send(0, .Add(2)) is .Ok(_) }
             assert p.try_send(2, .Boom) is .Ok(_)
             assert p.try_send(2, .Add(8)) is .Ok(_)
-            p.send_after(0, 60 * MS, .Add(7))
+            p.send_after(0, std.time.millis(60), .Add(7))
             nap(5)
             assert p.stop(0)
             assert !p.stop(0)

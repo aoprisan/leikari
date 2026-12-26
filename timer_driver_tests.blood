@@ -33,16 +33,16 @@ test "an earlier timer, a replaced one and a cancelled one" (seed: u64) {
     std.tasks.fiber_seed(seed)
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let (report, got, refused) = with_driver(0, 0, { (t: leikari.TimerDriver<u64, u64>, _out: std.sync.Channel<leikari.Fired<u64, u64>>) -> () =>
-            let _ = t.after(1, 300, 10)
-            let _ = t.after(2, 400, 20)
-            let _ = t.after(3, 90, 30)
+            let _ = t.after(1, std.time.nanos(300), 10)
+            let _ = t.after(2, std.time.nanos(400), 20)
+            let _ = t.after(3, std.time.nanos(90), 30)
             let _ = t.cancel(9)
             nap(50)
-            let _ = t.after(4, 20, 40)
-            let _ = t.after(2, 100, 21)
+            let _ = t.after(4, std.time.nanos(20), 40)
+            let _ = t.after(2, std.time.nanos(100), 21)
             let _ = t.cancel(3)
             nap(1000)
-            let _ = t.after(5, 60, 50)
+            let _ = t.after(5, std.time.nanos(60), 50)
         })
         // Without the times, `due` says enough: the clock is virtual.
         assert got == [
@@ -77,12 +77,12 @@ fn script(seed: u64) -> (Vec<(u64, leikari.Fired<u64, u64>)>, Vec<(u64, leikari.
             match rng.below(4) {
                 0 | 1 => {
                     let delay = 100 * (1 + rng.below(9))
-                    if t.after(key, delay, step) != .Some(core.after(now, key, delay, step)) { break }
+                    if t.after(key, std.time.nanos(delay), step) != .Some(core.after(now, key, delay, step)) { break }
                 }
                 2 => {
                     let period = 100 * (1 + rng.below(4))
                     let repeat = if rng.below(2) == 0 { leikari.Repeat.FixedRate } else { leikari.Repeat.FixedDelay }
-                    if t.every(key, period, repeat, step) != .Some(core.every(now, key, period, repeat, step)) { break }
+                    if t.every(key, std.time.nanos(period), repeat, step) != .Some(core.every(now, key, period, repeat, step)) { break }
                 }
                 _ => { let _ = t.cancel(key); let _ = core.cancel(key) }
             }
@@ -121,12 +121,12 @@ test "what does not fit is refused, and what is refused twice is in the report" 
     std.tasks.fiber_seed(seed)
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let (report, got, refused) = with_driver(2, 3, { (t: leikari.TimerDriver<u64, u64>, out: std.sync.Channel<leikari.Fired<u64, u64>>) -> () =>
-            let _ = t.every(1, 10, .FixedRate, 0)
+            let _ = t.every(1, std.time.nanos(10), .FixedRate, 0)
             nap(75)
             // It still listens, and there is room again.
             let _ = t.cancel(1)
             let _ = out.try_recv()
-            let _ = t.after(2, 5, 0)
+            let _ = t.after(2, std.time.nanos(5), 0)
             nap(20)
         })
         assert got.map { f => f.due } == [20, 80]
@@ -142,11 +142,11 @@ test "a closed destination ends the driver, and nothing can be armed any more" (
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let after_end: Vec<bool> = []
         let (report, got, refused) = with_driver(2, 0, { (t: leikari.TimerDriver<u64, u64>, out: std.sync.Channel<leikari.Fired<u64, u64>>) -> () =>
-            let _ = t.every(1, 10, .FixedRate, 0)
-            let _ = t.after(2, 500, 0)
+            let _ = t.every(1, std.time.nanos(10), .FixedRate, 0)
+            let _ = t.after(2, std.time.nanos(500), 0)
             std.sync.Channel.close(out)
             nap(100)
-            after_end.push(t.after(3, 1, 0).is_none())
+            after_end.push(t.after(3, std.time.nanos(1), 0).is_none())
             after_end.push(!t.cancel(2))
         })
         assert report.end == .NoDestination && report.pending == 2
@@ -161,8 +161,8 @@ test "pending timers do not fire when it is closed" (seed: u64) {
     std.tasks.fiber_seed(seed)
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let (report, got, refused) = with_driver(0, 0, { (t: leikari.TimerDriver<u64, u64>, _out: std.sync.Channel<leikari.Fired<u64, u64>>) -> () =>
-            let _ = t.after(1, 100, 0)
-            let _ = t.every(2, 100, .FixedDelay, 0)
+            let _ = t.after(1, std.time.nanos(100), 0)
+            let _ = t.every(2, std.time.nanos(100), .FixedDelay, 0)
             nap(50)
         })
         assert report.end == .Closed && report.pending == 2
@@ -178,7 +178,7 @@ fn cancelled(ns: u64) -> (u64, u64) needs { std.sys.Clock, std.tasks.Tasks } {
     let start = std.sys.Clock.now()
     scope {
         let driver = fork { let _ = serve(t, out, refused) }
-        let _ = t.after(1, 60000 * MS, 0)
+        let _ = t.after(1, std.time.seconds(60), 0)
         nap(ns)
         std.tasks.Task.cancel(move driver)
     }
@@ -209,10 +209,10 @@ test "a message already sent when its timer is replaced can be told by its numbe
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let last: Vec<u64> = []
         let (_, got, _) = with_driver(0, 0, { (t: leikari.TimerDriver<u64, u64>, _out: std.sync.Channel<leikari.Fired<u64, u64>>) -> () =>
-            let _ = t.after(1, 10, 0)
+            let _ = t.after(1, std.time.nanos(10), 0)
             nap(20)
             // Too late: the first message is in the queue.
-            if t.after(1, 10, 0) is .Some(n) { last.push(n) }
+            if t.after(1, std.time.nanos(10), 0) is .Some(n) { last.push(n) }
             nap(20)
         })
         assert got.len() == 2
@@ -240,7 +240,7 @@ test "the destination can be a mailbox of linear messages" (seed: u64) {
                     Mail.Timer { key: move key, msg: move msg }
                 })
             }
-            for key in ["t1", "t2", "t3"] { let _ = t.after(key.clone(), 10, "late") }
+            for key in ["t1", "t2", "t3"] { let _ = t.after(key.clone(), std.time.nanos(10), "late") }
             nap(20)
             t.close()
             std.tasks.Task.join_ok(move driver)
@@ -266,8 +266,8 @@ fn arm_many(t: leikari.TimerDriver<u64, u64>, me: u64) -> u64 needs { std.sys.Cl
         let key = me * EACH + i
         // The message is the earliest time at which it may come.
         let delay = (i % 40) * MS / 2
-        if t.after(key, delay, std.sys.Clock.now() + delay) is .Some(_) { armed += 1 }
-        if i % 3 == 1 { if t.after(key, 5 * MS, std.sys.Clock.now() + 5 * MS) is .Some(_) { armed += 1 } }
+        if t.after(key, std.time.nanos(delay), std.sys.Clock.now() + delay) is .Some(_) { armed += 1 }
+        if i % 3 == 1 { if t.after(key, std.time.millis(5), std.sys.Clock.now() + 5 * MS) is .Some(_) { armed += 1 } }
         if i % 3 == 2 { let _ = t.cancel(key) }
     }
     armed
@@ -303,7 +303,7 @@ test "nothing is lost, doubled or early, on real threads" {
             let armed = std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b) + std.tasks.Task.join_ok(move c) + std.tasks.Task.join_ok(move d)
             assert armed == TASKS * (EACH + (EACH + 1) / 3)
             // Due after all the others, so they have fired when this one does.
-            let _ = t.after(LAST, 30 * MS, 0)
+            let _ = t.after(LAST, std.time.millis(30), 0)
             while !over.load(.Relaxed) { nap(MS) }
             t.close()
             let report = std.tasks.Task.join_ok(move driver)

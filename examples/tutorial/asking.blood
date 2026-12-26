@@ -1,8 +1,6 @@
 /// Tutorial 3: request and reply, and the ways it can fail.
 namespace leikari_examples.tutorial.asking
 
-const MS: u64 = 1000000
-
 enum Msg {
     Set(u64),
     Get { to: std.sync.Sink<u64> },
@@ -20,7 +18,7 @@ fn thermostat(mailbox: std.sync.Channel<Msg>) -> leikari.Exit needs { std.sys.Cl
             .Set(t) => { target = t },
             .Get { to } => leikari.answer(move to, target),
             .Slow { to } => {
-                std.sys.Clock.sleep(std.time.nanos(300 * MS))
+                std.sys.Clock.sleep(std.time.millis(300))
                 leikari.answer(move to, target)
             },
             .Bad { to } => {
@@ -58,14 +56,14 @@ pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
         scope {
             let actor = fork { thermostat(mailbox) }
             tell(mailbox, .Set(23))
-            let got = leikari.ask(mailbox, 1000 * MS, { (move to: std.sync.Sink<u64>) -> Msg => Msg.Get { to: move to } })
+            let got = leikari.ask(mailbox, std.time.seconds(1), { (move to: std.sync.Sink<u64>) -> Msg => Msg.Get { to: move to } })
             say("get:  ${outcome(move got)}")
-            let bad = leikari.ask(mailbox, 1000 * MS, { (move to: std.sync.Sink<u64>) -> Msg => Msg.Bad { to: move to } })
+            let bad = leikari.ask(mailbox, std.time.seconds(1), { (move to: std.sync.Sink<u64>) -> Msg => Msg.Bad { to: move to } })
             say("bad:  ${outcome(move bad)}")
-            let slow = leikari.ask(mailbox, 50 * MS, { (move to: std.sync.Sink<u64>) -> Msg => Msg.Slow { to: move to } })
+            let slow = leikari.ask(mailbox, std.time.millis(50), { (move to: std.sync.Sink<u64>) -> Msg => Msg.Slow { to: move to } })
             say("slow: ${outcome(move slow)}")
             std.sync.Channel.close(mailbox)
-            let late = leikari.ask(mailbox, 50 * MS, { (move to: std.sync.Sink<u64>) -> Msg => Msg.Get { to: move to } })
+            let late = leikari.ask(mailbox, std.time.millis(50), { (move to: std.sync.Sink<u64>) -> Msg => Msg.Get { to: move to } })
             say("late: ${outcome(move late)}")
             let _ = std.tasks.Task.join_ok(move actor)
         }

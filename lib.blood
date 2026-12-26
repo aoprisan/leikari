@@ -43,7 +43,7 @@ enum Pulse { Go, Rebuild, Leave }
 /// What a wait between two messages ended with.
 enum Got<M> {
     Message { msg: M },
-    /// Nothing arrived for as long as [[run_timed]]'s `idle_ns`.
+    /// Nothing arrived for as long as [[run_timed]]'s `idle_after`.
     Idle,
     /// Nothing yet, but it is time to look up.
     Quiet,
@@ -69,14 +69,14 @@ pub fn run<S, M: ?Discard + std.Portable + std.Storable>(
         mailbox, init, receive,
         || -> Got<M> { wait_message(mailbox) },
         |mut _s: S| -> Step { Step.Continue },
-        |now: u64, _why: str| -> Ruling { rule(history.crash(policy, now)) },
+        |now: u64, _why: str| -> Ruling { rule(history.rule(policy, now)) },
         |_in_hand: bool| -> Pulse { Pulse.Go },
         |_on: bool| -> () {},
     )
 }
 
 /// [[run]] for an actor that needs the time: its handler can set [[Timers]], and `idle` runs
-/// whenever `idle_ns` pass without a message or a timer (`.None`: never).
+/// whenever `idle_after` passes without a message or a timer (`.None`: never).
 ///
 /// - A due timer and a queued message take turns, so neither starves the other.
 /// - Pending timers survive a restart, just as queued messages do. A periodic timer that is to
@@ -86,19 +86,20 @@ pub fn run_timed<S, M: ?Discard + std.Portable + std.Storable>(
     mailbox: std.sync.Channel<M>,
     timers: Timers<M>,
     policy: Policy,
-    idle_ns: Option<u64>,
+    idle_after: Option<std.time.Duration>,
     init: () -> S from {},
     receive: |mut S, move M| -> Step from {},
     idle: |mut S| -> Step from {},
 ) -> Exit needs { std.sys.Clock } {
     let history = Restarts.new()
+    let idle_ns = ns_of_some(idle_after)
     let rest = Rest.new()
     let agenda = Agenda.new<M>()
     let exit = serve(
         mailbox, init, receive,
         || -> Got<M> { wait_timed(mailbox, timers, mut agenda, mut rest, idle_ns, .None) },
         idle,
-        |now: u64, _why: str| -> Ruling { rule(history.crash(policy, now)) },
+        |now: u64, _why: str| -> Ruling { rule(history.rule(policy, now)) },
         |_in_hand: bool| -> Pulse { Pulse.Go },
         |_on: bool| -> () {},
     )

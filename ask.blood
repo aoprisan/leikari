@@ -22,14 +22,14 @@ const ROOM_POLL_NS: u64 = 1000000
 /// Sends a request and waits for one reply. `make` puts the reply handle into the message. The
 /// handle is linear, so a handler that neither answers nor releases it does not compile.
 ///
-/// `timeout_ns` covers the whole exchange: waiting for room in a full mailbox and then waiting for
+/// `timeout` covers the whole exchange: waiting for room in a full mailbox and then waiting for
 /// the reply.
 pub fn ask<M: ?Discard + std.Portable + std.Storable, R: std.Portable>(
     mailbox: std.sync.Channel<M>,
-    timeout_ns: u64,
+    timeout: std.time.Duration,
     make: |move std.sync.Sink<R>| -> M from {},
 ) -> Result<R, AskError<M>> {
-    exchange(timeout_ns, make, |move m: M| -> Result<(), std.sync.SendError<M>> { mailbox.try_send(move m) })
+    exchange(ns_of(timeout), make, |move m: M| -> Result<(), std.sync.SendError<M>> { mailbox.try_send(move m) })
 }
 
 /// The whole of an ask. `attempt` tries to send once, without waiting.

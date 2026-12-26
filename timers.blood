@@ -23,10 +23,10 @@ pub fn Timers.new<M: ?Discard + std.Portable + std.Storable>() -> Timers<M> {
     Timers { set: std.sync.Channel.unbounded<Timer<M>>(), next: std.sync.Atomic.new(0u64) }
 }
 
-/// Delivers `msg` to the actor's handler once `delay_ns` have passed. Timers due at the same
+/// Delivers `msg` to the actor's handler once `delay` has passed. Timers due at the same
 /// instant fire in the order they were set.
-pub fn Timers.after<M: ?Discard + std.Portable + std.Storable>(t: Timers<M>, delay_ns: u64, move msg: M) {
-    let _ = t.set_for(delay_ns, move msg)
+pub fn Timers.after<M: ?Discard + std.Portable + std.Storable>(t: Timers<M>, delay: std.time.Duration, move msg: M) {
+    let _ = t.set_for(ns_of(delay), move msg)
 }
 
 /// Sets a timer and says when it is due.

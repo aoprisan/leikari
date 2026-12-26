@@ -145,10 +145,10 @@ fn work(p: leikari.Pool<u64, Msg>, log: std.sync.Channel<(u64, u64, u64)>) needs
         let at = std.sys.Clock.now() / MS
         match m {
             .Note(n) => { let _ = log.send((a, at, n)); leikari.Step.Continue },
-            .Arm { ms, note } => { p.send_after(a, ms * MS, .Note(note)); leikari.Step.Continue },
+            .Arm { ms, note } => { p.send_after(a, std.time.nanos(ms * MS), .Note(note)); leikari.Step.Continue },
             .Tick { left } => {
                 let _ = log.send((a, at, left))
-                if left > 0 { p.send_after(a, 10 * MS, .Tick { left: left - 1 }) }
+                if left > 0 { p.send_after(a, std.time.millis(10), .Tick { left: left - 1 }) }
                 leikari.Step.Continue
             },
             .Boom => leikari.Step.Crash { reason: "boom" },
@@ -169,9 +169,9 @@ test "timers fire in due order, soon after their time, on any worker" (seed: u64
             assert p.send(0, .Arm { ms: 30, note: 3 }) is .Ok(_)
             assert p.send(0, .Arm { ms: 10, note: 1 }) is .Ok(_)
             assert p.send(0, .Arm { ms: 10, note: 2 }) is .Ok(_)
-            p.send_after(1, 20 * MS, .Tick { left: 2 })
-            p.send_after(1, 500 * MS, .Note(9))
-            p.send_after(1, 400 * MS, .Note(8))
+            p.send_after(1, std.time.millis(20), .Tick { left: 2 })
+            p.send_after(1, std.time.millis(500), .Note(9))
+            p.send_after(1, std.time.millis(400), .Note(8))
             std.sys.Clock.sleep(std.time.nanos(70 * MS))
             p.close()
             std.tasks.Task.join_ok(move w1)
@@ -199,9 +199,9 @@ test "a due timer needs no room in the mailbox, takes turns with it, and outlive
     std.tasks.fiber_seed(seed)
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         // A budget of one, so that whose turn it is has to survive from one turn to the next.
-        let p = leikari.Pool.new<u64, Msg>(1, 4, 1, .{ backoff_ns: 20 * MS })
+        let p = leikari.Pool.new<u64, Msg>(1, 4, 1, .{ backoff: std.time.millis(20) })
         let log = std.sync.Channel.new<(u64, u64, u64)>(0)
-        for n in [1u64, 2, 3] { p.send_after(0, n, .Note(n)) }
+        for n in [1u64, 2, 3] { p.send_after(0, std.time.nanos(n), .Note(n)) }
         for m in [Msg.Boom, .Note(11), .Note(12), .Note(13)] { assert p.try_send(0, m) is .Ok(_) }
         scope {
             let w = fork { work(p, log) }
@@ -226,8 +226,8 @@ test "what an ended actor's timers held comes back" (seed: u64) {
             let w = fork { work(p, log) }
             assert p.send(0, .Quit) is .Ok(_)
             // Due after its actor has ended, and not due before the pool closes.
-            p.send_after(0, 20 * MS, .Note(1))
-            p.send_after(0, 90 * MS, .Note(2))
+            p.send_after(0, std.time.millis(20), .Note(1))
+            p.send_after(0, std.time.millis(90), .Note(2))
             std.sys.Clock.sleep(std.time.nanos(50 * MS))
             p.close()
             std.tasks.Task.join_ok(move w)
@@ -248,7 +248,7 @@ test "an actor that always sets another timer does not keep a closed pool open" 
         scope {
             let w = fork {
                 p.work({ (_a: u64) -> u64 => 0u64 }, { (a: u64, mut _s: u64, move m: Msg) -> leikari.Step =>
-                    p.send_after(a, MS, m)
+                    p.send_after(a, std.time.millis(1), m)
                     leikari.Step.Continue
                 })
             }
@@ -272,7 +272,7 @@ test "timers come back soonest first, whatever order they were set in" (seed: u6
         for i in 0..t.pick(60) {
             // Few different delays, so that ties are common.
             let d = t.pick(16)
-            timers.after(d, (d, i))
+            timers.after(std.time.nanos(d), (d, i))
             expected.push((d, i))
         }
         expected.sort()
@@ -293,7 +293,7 @@ test "an actor can hold a reply handle back in a timer" (seed: u64) {
             let w = fork {
                 p.work({ (_a: u64) -> u64 => 0u64 }, { (a: u64, mut _s: u64, move m: Req) -> leikari.Step =>
                     match move m {
-                        .Ask { to } => p.send_after(a, 20 * MS, Req.Due { to: move to }),
+                        .Ask { to } => p.send_after(a, std.time.millis(20), Req.Due { to: move to }),
                         .Due { to } => leikari.answer(move to, 42),
                     }
                     leikari.Step.Continue
@@ -339,12 +339,12 @@ test "on real threads: 1000 actors on 4 workers get all of 20000 timers, none ea
                         let _ = fired.fetch_add(1, .SeqCst)
                         n = n + 1
                         let delay = (a * 7 + n * 13) % 5 * 100000
-                        if n < 20 { p.send_after(a, delay, now + delay) }
+                        if n < 20 { p.send_after(a, std.time.nanos(delay), now + delay) }
                         leikari.Step.Continue
                     })
                 })
             }
-            for a in 0u64..1000 { p.send_after(a, a * 1000, 0) }
+            for a in 0u64..1000 { p.send_after(a, std.time.nanos(a * 1000), 0) }
             let from = std.sync.wait_clock_ns()
             while fired.load(.SeqCst) < 20000 && std.sync.wait_clock_ns() - from < 20000 * MS {
                 std.sys.Clock.sleep(std.time.nanos(MS))
@@ -379,9 +379,9 @@ test "on real threads: a timer set while another fires is not forgotten" {
             for a in 1u64..3 { assert p.try_send(a, 0) is .Ok(_) }
             let answered: u64 = 0
             for round in 0..rounds {
-                p.send_after(0, 0, round)
+                p.send_after(0, std.time.nanos(0), round)
                 for _ in 0..round % 32 { let _ = std.sync.wait_clock_ns() }
-                p.send_after(0, 0, round)
+                p.send_after(0, std.time.nanos(0), round)
                 let want = 2 * round + 2
                 let from = std.sync.wait_clock_ns()
                 while handled.load(.SeqCst) < want && std.sync.wait_clock_ns() - from < 2000000000 {}

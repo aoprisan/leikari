@@ -2,15 +2,15 @@ namespace leikari
 
 /// How many restarts to allow inside a sliding window, and how long to wait before each.
 ///
-/// The wait doubles with every crash in a row, from `backoff_ns` up to `max_backoff_ns`. Leave
-/// `max_backoff_ns` at 0 for a constant wait. A crash counts as "in a row" until the actor has run
-/// for a whole `window_ns` without one.
+/// The wait doubles with every crash in a row, from `backoff` up to `max_backoff`. Leave
+/// `max_backoff` at 0 for a constant wait. A crash counts as "in a row" until the actor has run
+/// for a whole `window` without one.
 @derive(Copy, Eq, Show)
 pub struct Policy {
     pub max_restarts: u64 = 3,
-    pub window_ns: u64 = 5000000000,
-    pub backoff_ns: u64 = 0,
-    pub max_backoff_ns: u64 = 0,
+    pub window: std.time.Duration = std.time.seconds(5),
+    pub backoff: std.time.Duration = std.time.nanos(0),
+    pub max_backoff: std.time.Duration = std.time.nanos(0),
     /// `.Some(seed)` spreads each wait over the upper half of its range, so actors that crashed
     /// together do not retry together. See [[Policy.jittered]].
     pub jitter_seed: Option<u64> = .None,
@@ -26,9 +26,11 @@ pub fn Policy.jittered(p: Policy) -> Policy needs { std.sys.Random } fails { std
 
 /// The wait before the restart that follows `streak` earlier crashes in a row. `draw` picks the
 /// jitter and is ignored without a `jitter_seed`.
-pub fn Policy.delay(p: Policy, streak: u64, draw: u64) -> u64 {
-    let cap = std.num.max(p.backoff_ns, p.max_backoff_ns)
-    let wait = p.backoff_ns
+pub fn Policy.delay(p: Policy, streak: u64, draw: u64) -> std.time.Duration { std.time.nanos(p.delay_ns(streak, draw)) }
+
+fn Policy.delay_ns(p: Policy, streak: u64, draw: u64) -> u64 {
+    let wait = ns_of(p.backoff)
+    let cap = std.num.max(wait, ns_of(p.max_backoff))
     for _ in 0..streak {
         if wait == 0 || wait >= cap { break }
         wait = if wait > cap / 2 { cap } else { wait * 2 }
@@ -62,7 +64,8 @@ pub fn Restarts.total(r: Restarts) -> u64 { r.total }
 /// Records a crash at `now` and says whether the actor may restart. A clock that steps back
 /// counts as no time passing, which can only make the answer stricter.
 pub fn Restarts.allow(mut r: Restarts, p: Policy, now: u64) -> bool {
-    r.times.retain { t => now <= t || now - t < p.window_ns }
+    let window = ns_of(p.window)
+    r.times.retain { t => now <= t || now - t < window }
     if r.times.len() >= p.max_restarts { return false }
     r.times.push(now)
     r.total = r.total + 1
@@ -70,10 +73,15 @@ pub fn Restarts.allow(mut r: Restarts, p: Policy, now: u64) -> bool {
 }
 
 /// [[Restarts.allow]], plus how long to wait before the restart. `.None` means give up.
-pub fn Restarts.crash(mut r: Restarts, p: Policy, now: u64) -> Option<u64> {
+pub fn Restarts.crash(mut r: Restarts, p: Policy, now: u64) -> Option<std.time.Duration> {
+    match r.rule(p, now) { .Some(wait_ns) => .Some(std.time.nanos(wait_ns)), .None => .None }
+}
+
+/// [[Restarts.crash]] with the wait in nanoseconds.
+fn Restarts.rule(mut r: Restarts, p: Policy, now: u64) -> Option<u64> {
     if !r.allow(p, now) { return .None }
-    if now >= r.resumed && now - r.resumed >= p.window_ns { r.streak = 0 }
-    let wait = p.delay(r.streak, r.total)
+    if now >= r.resumed && now - r.resumed >= ns_of(p.window) { r.streak = 0 }
+    let wait = p.delay_ns(r.streak, r.total)
     r.streak = r.streak + 1
     r.resumed = if now > std.u64.MAX - wait { std.u64.MAX } else { now + wait }
     .Some(wait)

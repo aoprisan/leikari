@@ -69,7 +69,7 @@ svg.d{display:block;width:100%;height:auto;max-width:720px;color:var(--ink)}svg.
 <p><code>ask</code> sends a message with a reply handle in it and waits, up to one deadline. What matters after a failure is whether the actor saw the question.</p>
 <div class="row" id="askb" role="group" aria-label="Outcome"></div>
 <div class="two" style="margin-top:20px"><div><p class="say" id="asksay"></p><p id="askmore"></p></div><div><svg class="d" id="asksvg" viewBox="0 0 640 270" role="img"></svg></div></div>
-<pre>leikari.ask(mailbox, 1000 * MS, { (move to: std.sync.Sink&lt;u64>) -> Msg => Msg.Get { to: move to } })</pre>
+<pre>leikari.ask(mailbox, std.time.seconds(1), { (move to: std.sync.Sink&lt;u64>) -> Msg => Msg.Get { to: move to } })</pre>
 </div></section>
 
 <section class="band"><div class="in">
@@ -168,7 +168,7 @@ function policy(){
   const top=Math.max(...rows.map(r=>r[0]+r[1]),1);
   $('tl').innerHTML=rows.map(r=>`<div><u class="r" style="width:${Math.max(.8,r[0]/top*68)}%"></u><u class="w" style="width:${r[1]/top*68}%"></u><s>${r[2]}</s></div>`).join('');
   $('polsay').textContent=gone?`Gives up at crash ${rows.length}, after ${secs(t)}.`:'Still trying after 12 crashes. At this pace it never gives up.';
-  $('polcode').textContent=`let policy: leikari.Policy = .{ max_restarts: ${v.max}, window_ns: ${win} * MS, backoff_ns: ${v.back} * MS, max_backoff_ns: ${v.cap*1000} * MS }`}
+  $('polcode').textContent=`let policy: leikari.Policy = .{ max_restarts: ${v.max}, window: std.time.millis(${win}), backoff: std.time.millis(${v.back}), max_backoff: std.time.seconds(${v.cap}) }`}
 $('sl').oninput=policy;policy();
 
 // ---- asking ----

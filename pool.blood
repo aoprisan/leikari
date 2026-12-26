@@ -242,13 +242,13 @@ pub fn Pool.send<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(
 pub fn Pool.ask<S: std.Portable, M: ?Discard + std.Portable + std.Storable, R: std.Portable>(
     p: Pool<S, M>,
     to: u64,
-    timeout_ns: u64,
+    timeout: std.time.Duration,
     make: |move std.sync.Sink<R>| -> M from {},
 ) -> Result<R, AskError<M>> {
-    exchange(timeout_ns, make, |move m: M| -> Result<(), std.sync.SendError<M>> { p.try_send(to, move m) })
+    exchange(ns_of(timeout), make, |move m: M| -> Result<(), std.sync.SendError<M>> { p.try_send(to, move m) })
 }
 
-/// Delivers `msg` to actor number `to` once `delay_ns` have passed: never before, and normally less
+/// Delivers `msg` to actor number `to` once `delay` has passed: never before, and normally less
 /// than 5 ms after, unless all workers are busy. For an actor to set its own timers, call this from
 /// the handler; any other task may call it too.
 ///
@@ -259,9 +259,9 @@ pub fn Pool.ask<S: std.Portable, M: ?Discard + std.Portable + std.Storable, R: s
 /// - [[Pool.close]] does not wait for timers. What has not fired by then, or came due after its actor
 ///   had ended, is in [[Report]]'s `unfired`.
 /// - There is no cancel. Put a number in the message and ignore the ones that are out of date.
-pub fn Pool.send_after<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, to: u64, delay_ns: u64, move msg: M) {
+pub fn Pool.send_after<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: Pool<S, M>, to: u64, delay: std.time.Duration, move msg: M) {
     assert to < p.slots.len_linear()
-    p.expect(p.timers.set_for(delay_ns, Letter { to, msg: move msg }))
+    p.expect(p.timers.set_for(ns_of(delay), Letter { to, msg: move msg }))
 }
 
 /// Takes out the oldest crash that nobody has looked at yet, without waiting. The pool keeps the latest
@@ -514,8 +514,8 @@ fn Pool.turn<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(
             .Stop => { exit = .Some(.Stopped { restarts: history.total() }) },
             .Crash { reason } => {
                 let at = std.sys.Clock.now()
-                let granted = history.crash(p.policy, at)
-                let verdict: Verdict = match granted { .Some(wait_ns) => Verdict.Restarted { wait_ns }, .None => .GaveUp }
+                let granted = history.rule(p.policy, at)
+                let verdict: Verdict = match granted { .Some(wait_ns) => Verdict.Restarted { wait: std.time.nanos(wait_ns) }, .None => .GaveUp }
                 note(actor, at, reason, verdict)
                 match granted {
                     .Some(wait_ns) => if wait_ns > 0 {

@@ -41,7 +41,7 @@ If the actor cannot answer, it has to say so by releasing the handle:
 `ask` puts the handle into the message for you. The deadline covers everything: waiting for room in the mailbox, and then for the answer.
 
 ```blood
-            let got = leikari.ask(mailbox, 1000 * MS, { (move to: std.sync.Sink<u64>) -> Msg => Msg.Get { to: move to } })
+            let got = leikari.ask(mailbox, std.time.seconds(1), { (move to: std.sync.Sink<u64>) -> Msg => Msg.Get { to: move to } })
 ```
 
 ## Four ways to get no answer

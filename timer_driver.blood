@@ -55,25 +55,26 @@ pub fn TimerDriver.new<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Sto
     TimerDriver { orders: std.sync.Channel.new<Order<K, M>>(orders), last_generation: std.sync.Atomic.new(0u64) }
 }
 
-/// Arms `key` to fire once, `delay_ns` from now, and gives the number of this arming. If `key` was
+/// Arms `key` to fire once, `delay` from now, and gives the number of this arming. If `key` was
 /// armed, this replaces that timer. `.None` if the driver has ended or the caller's own scope was
 /// cancelled: then nothing was armed.
 pub fn TimerDriver.after<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, M: std.Clone + std.Portable + std.Storable>(
-    t: TimerDriver<K, M>, move key: K, delay_ns: u64, move msg: M,
+    t: TimerDriver<K, M>, move key: K, delay: std.time.Duration, move msg: M,
 ) -> Option<u64> needs { std.sys.Clock } {
-    t.arm(move key, delay_ns, .None, move msg)
+    t.arm(move key, ns_of(delay), .None, move msg)
 }
 
 /// Like [[TimerDriver.after]], but fires again and again, first after one period, until the timer
-/// is cancelled or replaced. All its messages have the same number. A period of 0 is a broken
-/// contract, and traps.
+/// is cancelled or replaced. All its messages have the same number. A period of 0 or
+/// less is a broken contract, and traps.
 ///
 /// With `FixedDelay` the next period starts when a message was sent, not when its receiver was
 /// done with it.
 pub fn TimerDriver.every<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, M: std.Clone + std.Portable + std.Storable>(
-    t: TimerDriver<K, M>, move key: K, period_ns: u64, repeat: Repeat, move msg: M,
-) -> Option<u64> needs { std.sys.Clock } requires period_ns > 0 {
-    t.arm(move key, period_ns, .Some((period_ns, repeat)), move msg)
+    t: TimerDriver<K, M>, move key: K, period: std.time.Duration, repeat: Repeat, move msg: M,
+) -> Option<u64> needs { std.sys.Clock } requires sponn.to_nanos(period) > 0 {
+    let ns = ns_of(period)
+    t.arm(move key, ns, .Some((ns, repeat)), move msg)
 }
 
 priv fn TimerDriver.arm<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, M: std.Clone + std.Portable + std.Storable>(

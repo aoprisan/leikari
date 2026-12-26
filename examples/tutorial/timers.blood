@@ -1,8 +1,6 @@
 /// Tutorial 4: messages to self, and being idle.
 namespace leikari_examples.tutorial.timers
 
-const MS: u64 = 1000000
-
 @derive(Copy)
 enum Msg { Tick }
 
@@ -12,14 +10,14 @@ pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
     provide { std.tasks.PoolTasks } {
         let mailbox = std.sync.Channel.new<Msg>(1)
         let timers = leikari.Timers.new<Msg>()
-        timers.after(0, .Tick)
+        timers.after(std.time.nanos(0), .Tick)
         let exit = scope {
             let actor = fork {
-                leikari.run_timed(mailbox, timers, .{}, .Some(200 * MS), { => 0u64 },
+                leikari.run_timed(mailbox, timers, .{}, .Some(std.time.millis(200)), { => 0u64 },
                     { (mut ticks: u64, move _m: Msg) -> leikari.Step =>
                         ticks = ticks + 1
                         say("tick $ticks")
-                        if ticks < 3 { timers.after(20 * MS, .Tick) }
+                        if ticks < 3 { timers.after(std.time.millis(20), .Tick) }
                         leikari.Step.Continue
                     },
                     { (mut ticks: u64) -> leikari.Step =>

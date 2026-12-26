@@ -88,7 +88,7 @@ fn Roster.look(mut r: Roster, child: u64, in_hand: bool) -> Pulse {
 /// down. A child that is about to end is not restarted.
 fn Roster.crash(mut r: Roster, child: u64, policy: Policy, now: u64) -> Ruling {
     if r.ending(child) { return .Leave }
-    match r.history.crash(policy, now) {
+    match r.history.rule(policy, now) {
         .Some(wait_ns) => {
             r.outdate_with(child)
             // The child that crashed starts over by itself, not at its next look.
@@ -247,7 +247,7 @@ pub fn Group.restart(g: Group, child: u64) -> bool {
 /// [[Group.run_timed]] child.
 pub fn Group.next_crash(g: Group) -> Option<Crash> { g.crashes.with { mut l => l.take() } }
 
-/// Who has been in the middle of a handler, an `idle` call or an `init` for at least `at_least_ns`,
+/// Who has been in the middle of a handler, an `idle` call or an `init` for at least `at_least`,
 /// longest first. With 0, everybody at work right now.
 ///
 /// A handler that never returns is no crash: nothing restarts it, and a shutdown waits for it. A
@@ -255,9 +255,9 @@ pub fn Group.next_crash(g: Group) -> Option<Crash> { g.crashes.with { mut l => l
 /// for an [[ask]], counts as work. Waiting for a message or for a backoff to pass does not.
 ///
 /// Ask the outermost group, as with [[Group.next_crash]].
-pub fn Group.busy(g: Group, at_least_ns: u64) -> Vec<Busy> {
+pub fn Group.busy(g: Group, at_least: std.time.Duration) -> Vec<Busy> {
     let now = std.sync.wait_clock_ns()
-    g.office.with { mut o => o.busy(now, at_least_ns) }
+    g.office.with { mut o => o.busy(now, ns_of(at_least)) }
 }
 
 /// Gives the calling thread a desk in the outermost group. `path` starts at a child of `g`.
@@ -320,12 +320,13 @@ pub fn Group.run_timed<S, M: ?Discard + std.Portable + std.Storable>(
     child: u64,
     mailbox: std.sync.Channel<M>,
     timers: Timers<M>,
-    idle_ns: Option<u64>,
+    idle_after: Option<std.time.Duration>,
     init: () -> S from {},
     receive: |mut S, move M| -> Step from {},
     idle: |mut S| -> Step from {},
 ) -> Exit needs { std.sys.Clock } {
     g.enter(child)
+    let idle_ns = ns_of_some(idle_after)
     let rest = Rest.new()
     let agenda = Agenda.new<M>()
     let desk = g.sit([child])
@@ -513,7 +514,7 @@ fn Group.crashed(g: Group, child: u64, now: u64, reason: str) -> Ruling {
     let policy = g.policy
     let ruling = g.roster.with { mut r => r.crash(child, policy, now) }
     let verdict: Verdict = match ruling {
-        .Restart { wait_ns } => Verdict.Restarted { wait_ns },
+        .Restart { wait_ns } => Verdict.Restarted { wait: std.time.nanos(wait_ns) },
         .GiveUp => .GaveUp,
         .Leave => .Ended,
     }

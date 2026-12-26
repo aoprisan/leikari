@@ -479,7 +479,7 @@ test "three levels: a crash at the top reaches the bottom, and shutdown runs in 
 test "a shutdown cuts a branch's backoff short" (seed: u64) {
     std.tasks.fiber_seed(seed)
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let (_, _, b) = tree(.OneForOne, .{ backoff_ns: 3600000 * MS }, { (g: leikari.Group, boxes: Vec<std.sync.Channel<Msg>>) -> () =>
+        let (_, _, b) = tree(.OneForOne, .{ backoff: std.time.seconds(3600) }, { (g: leikari.Group, boxes: Vec<std.sync.Channel<Msg>>) -> () =>
             say(boxes, 2, .Boom)
             say(boxes, 2, .Boom)
             nap(50)
@@ -515,7 +515,7 @@ test "cancelling the scope ends a branch and says so" (seed: u64) {
 @timeout(ms: 20000)
 test "on real threads: cancelling the scope ends a branch that backs off" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
-        let g = leikari.Group.new(.OneForOne, .{ backoff_ns: 3600000 * MS }, 1)
+        let g = leikari.Group.new(.OneForOne, .{ backoff: std.time.seconds(3600) }, 1)
         let boxes: Vec<std.sync.Channel<Msg>> = [std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8)]
         let log = std.sync.Channel.new<u64>(0)
         let from = std.sys.Clock.now()

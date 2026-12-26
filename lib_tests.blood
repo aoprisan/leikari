@@ -53,7 +53,7 @@ test "one crash over the limit gives up and names the reason" {
 }
 
 test "old crashes leave the window" {
-    let p: leikari.Policy = .{ max_restarts: 1, window_ns: 100 }
+    let p: leikari.Policy = .{ max_restarts: 1, window: std.time.nanos(100) }
     let r = leikari.Restarts.new()
     assert r.allow(p, 0)
     assert !r.allow(p, 99)
@@ -63,7 +63,7 @@ test "old crashes leave the window" {
 
 test "never more restarts than the limit inside any window" {
     verify.property(seed: 11, trials: 300) { mut t =>
-        let p: leikari.Policy = .{ max_restarts: t.pick(4), window_ns: 1 + t.pick(20) }
+        let p: leikari.Policy = .{ max_restarts: t.pick(4), window: std.time.nanos(1 + t.pick(20)) }
         let r = leikari.Restarts.new()
         let now: u64 = 0
         let granted: Vec<u64> = []
@@ -72,7 +72,7 @@ test "never more restarts than the limit inside any window" {
             now = now + t.pick(8)
             if r.allow(p, now) { granted.push(now) }
             let recent: u64 = 0
-            for g in granted { if now - g < p.window_ns { recent = recent + 1 } }
+            for g in granted { if now - g < leikari.ns_of(p.window) { recent = recent + 1 } }
             if recent > p.max_restarts { ok = false }
         }
         ok
@@ -114,12 +114,12 @@ test "ask gets a reply from a forked actor, and a dropped handle is NoReply" {
             let actor = fork { serve(mailbox) }
             post(mailbox, .Bump)
             post(mailbox, .Bump)
-            let first: u64 = match move leikari.ask(mailbox, 5000000000, { (move to: std.sync.Sink<u64>) -> Req => Req.Get { to: move to } }) {
+            let first: u64 = match move leikari.ask(mailbox, std.time.seconds(5), { (move to: std.sync.Sink<u64>) -> Req => Req.Get { to: move to } }) {
                 .Ok(n) => n,
                 .Err(.Undelivered { msg } | .Full { msg }) => { dispose(move msg); 999 },
                 .Err(.NoReply | .Timeout) => 998,
             }
-            let second = match move leikari.ask(mailbox, 5000000000, { (move to: std.sync.Sink<u64>) -> Req => Req.Refuse { to: move to } }) {
+            let second = match move leikari.ask(mailbox, std.time.seconds(5), { (move to: std.sync.Sink<u64>) -> Req => Req.Refuse { to: move to } }) {
                 .Err(.NoReply) => true,
                 .Err(.Undelivered { msg } | .Full { msg }) => { dispose(move msg); false },
                 .Ok(_) | .Err(.Timeout) => false,

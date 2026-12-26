@@ -26,7 +26,7 @@ fn work(p: leikari.Pool<u64, Req>) needs { std.sys.Clock } {
         match move m {
             .Add(k) => { n = n + k },
             .Get { to } => leikari.answer(move to, n),
-            .Later { ms, to } => p.send_after(a, ms * MS, Req.Get { to: move to }),
+            .Later { ms, to } => p.send_after(a, std.time.nanos(ms * MS), Req.Get { to: move to }),
             .Busy { ms, to } => { std.sys.Clock.sleep(std.time.nanos(ms * MS)); leikari.answer(move to, n) },
             .Fail { to } => { std.sync.Sink.release(move to); return leikari.Step.Crash { reason: "fail" } },
             .Quit => { return leikari.Step.Stop },
@@ -68,19 +68,19 @@ fn seen(move r: Result<u64, leikari.AskError<Req>>) -> Seen {
 }
 
 fn get(p: leikari.Pool<u64, Req>, to: u64, ms: u64) -> Seen {
-    seen(p.ask(to, ms * MS, { (move r: std.sync.Sink<u64>) -> Req => Req.Get { to: move r } }))
+    seen(p.ask(to, std.time.nanos(ms * MS), { (move r: std.sync.Sink<u64>) -> Req => Req.Get { to: move r } }))
 }
 
 fn later(p: leikari.Pool<u64, Req>, to: u64, ms: u64, after: u64) -> Seen {
-    seen(p.ask(to, ms * MS, { (move r: std.sync.Sink<u64>) -> Req => Req.Later { ms: after, to: move r } }))
+    seen(p.ask(to, std.time.nanos(ms * MS), { (move r: std.sync.Sink<u64>) -> Req => Req.Later { ms: after, to: move r } }))
 }
 
 fn busy(p: leikari.Pool<u64, Req>, to: u64, ms: u64, hold: u64) -> Seen {
-    seen(p.ask(to, ms * MS, { (move r: std.sync.Sink<u64>) -> Req => Req.Busy { ms: hold, to: move r } }))
+    seen(p.ask(to, std.time.nanos(ms * MS), { (move r: std.sync.Sink<u64>) -> Req => Req.Busy { ms: hold, to: move r } }))
 }
 
 fn ask_and_crash(p: leikari.Pool<u64, Req>, to: u64) -> Seen {
-    seen(p.ask(to, 1000 * MS, { (move r: std.sync.Sink<u64>) -> Req => Req.Fail { to: move r } }))
+    seen(p.ask(to, std.time.seconds(1), { (move r: std.sync.Sink<u64>) -> Req => Req.Fail { to: move r } }))
 }
 
 @tag("vm")

@@ -1,15 +1,13 @@
 /// Tutorial 2: crashes, restarts and giving up.
 namespace leikari_examples.tutorial.crashes
 
-const MS: u64 = 1000000
-
 @derive(Copy, Show)
 enum Msg { Add(u64), Boom }
 
 fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
 
 fn count(mailbox: std.sync.Channel<Msg>) -> leikari.Exit needs { std.sys.Clock, std.sys.Stdio } {
-    let policy: leikari.Policy = .{ max_restarts: 2, window_ns: 5000 * MS, backoff_ns: 20 * MS, max_backoff_ns: 1000 * MS }
+    let policy: leikari.Policy = .{ max_restarts: 2, window: std.time.seconds(5), backoff: std.time.millis(20), max_backoff: std.time.seconds(1) }
     leikari.run(mailbox, policy,
         { =>
             say("fresh state")
