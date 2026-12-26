@@ -341,28 +341,36 @@ fn count(g: leikari.Group, child: u64, mailbox: std.sync.Channel<Msg>, log: std.
 
 fn nap(ns: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ns)) }
 
+/// Waits for the next entry in a log.
+fn read(log: std.sync.Channel<u64>) -> u64 { log.recv() ?? 0 }
+
+/// Waits until somebody has crashed. Whatever is sent after that meets rebuilt state.
+fn await_crash(g: leikari.Group) needs { std.sys.Clock } { while g.next_crash() is .None { nap(MS) } }
+
 /// Two children: child 0 has counted to 5, then child 1 crashes, then child 0 gets another 1.
 fn crash_next_door(strategy: leikari.Strategy) -> (Vec<u64>, leikari.Exit, leikari.Exit) needs { std.sys.Clock, std.tasks.Tasks } {
     let g = leikari.Group.new(strategy, .{}, 2)
     let a = std.sync.Channel.new<Msg>(8)
     let b = std.sync.Channel.new<Msg>(8)
     let log = std.sync.Channel.new<u64>(0)
+    let seen: Vec<u64> = []
     let (x, y) = scope {
         let ta = fork { count(g, 0, a, log) }
         let tb = fork { count(g, 1, b, log) }
         let _ = a.send(.Add(5))
-        nap(20 * MS)
+        seen.push(read(log))
         let _ = b.send(.Boom)
-        nap(20 * MS)
+        await_crash(g)
         let _ = a.send(.Add(1))
-        nap(20 * MS)
+        seen.push(read(log))
         g.shutdown()
         (std.tasks.Task.join_ok(move ta), std.tasks.Task.join_ok(move tb))
     }
     leikari.Group.release(move g)
     std.sync.Channel.release(move a)
     std.sync.Channel.release(move b)
-    (std.sync.Channel.into_vec(move log), x, y)
+    for entry in std.sync.Channel.into_vec(move log) { seen.push(entry) }
+    (seen, x, y)
 }
 
 @tag("vm")
@@ -388,31 +396,33 @@ test "one-for-all rebuilds the sibling's state too" (seed: u64) {
 }
 
 /// Three children count to 5, `crashed` crashes, and each gets another 1. What each logged for that 1,
-/// without its number: 6 on old state, 1 on new.
+/// without its number: 6 on old state, 1 on new. The three run side by side, so they log in any order.
 fn crash_one_of_three(crashed: u64) -> (Vec<u64>, Vec<leikari.Exit>) needs { std.sys.Clock, std.tasks.Tasks } {
     let g = leikari.Group.new(.RestForOne, .{}, 3)
     let boxes: Vec<std.sync.Channel<Msg>> = [std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8), std.sync.Channel.new<Msg>(8)]
     let log = std.sync.Channel.new<u64>(0)
+    let totals: Vec<u64> = [0, 0, 0]
     let exits: Vec<leikari.Exit> = scope {
         let ta = fork { count(g, 0, boxes[0], log) }
         let tb = fork { count(g, 1, boxes[1], log) }
         let tc = fork { count(g, 2, boxes[2], log) }
         for child in 0u64..3 { let _ = boxes[child].send(.Add(5)) }
-        nap(20 * MS)
+        for _ in 0u64..3 { assert read(log) % 1000 == 5 }
         let _ = boxes[crashed].send(.Boom)
-        nap(20 * MS)
-        for child in 0u64..3 { let _ = boxes[child].send(.Add(1)); nap(5 * MS) }
-        nap(20 * MS)
+        await_crash(g)
+        for child in 0u64..3 { let _ = boxes[child].send(.Add(1)) }
+        for _ in 0u64..3 {
+            let entry = read(log)
+            totals[entry / 1000] = entry % 1000
+        }
         g.shutdown()
         [std.tasks.Task.join_ok(move ta), std.tasks.Task.join_ok(move tb), std.tasks.Task.join_ok(move tc)]
     }
     leikari.Group.release(move g)
     for box in move boxes { std.sync.Channel.release(move box) }
-    let all = std.sync.Channel.into_vec(move log)
-    assert all.len() == 9
-    // The first three are the 5s in any order, the last three the goodbyes.
-    assert [all[6], all[7], all[8]] == [2999, 1999, 999]
-    ([all[3], all[4] - 1000, all[5] - 2000], move exits)
+    // What is left are the goodbyes, last child first.
+    assert std.sync.Channel.into_vec(move log) == [2999, 1999, 999]
+    (totals, move exits)
 }
 
 @tag("vm")
