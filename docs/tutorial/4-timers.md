@@ -53,7 +53,7 @@ timers left: 0
 
 - A timer never fires early. It fires between two messages, so a slow handler makes it late.
 - **Timers survive a crash**, like messages do. Set the next tick *first* in the handler: if the handler crashes before that, the ticking ends. [`device.blood`](../../examples/device.blood) shows this.
-- There is no cancel. Put a number into the message and ignore those that are out of date.
+- There is no cancel. Put a number into the message and ignore those that are out of date. Or use timers by key, see [lesson 9](9-watchdog.md).
 - Like the mailbox, `Timers` belongs to you. What never fired is in `Timers.into_vec`.
 
 Next: [5. Groups](5-groups.md)

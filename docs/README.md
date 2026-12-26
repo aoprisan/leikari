@@ -3,7 +3,7 @@
 **Experimental.** Read the [limits](../README.md#limits) first.
 
 - **[Visual guide](visual/index.html)**: crash actors in the browser and see what the others do. GitHub shows the source only: download the file and open it.
-- **Tutorial**: nine short lessons. Each has a program you can run, and its code and output are checked in CI.
+- **Tutorial**: ten short lessons. Each has a program you can run, and its code and output are checked in CI.
 - **[Reference](reference.md)**: every public call, and the usual mistakes.
 - **[Design decisions](adr)**: why things are as they are.
 
@@ -19,7 +19,8 @@
 | [6. Trees](tutorial/6-trees.md) | Groups in groups, and how a failure climbs |
 | [7. Pools](tutorial/7-pools.md) | Thousands of actors on a few threads |
 | [8. Watching and steering](tutorial/8-watching.md) | Stuck actors, `restart` and `stop` |
-| [9. Testing](tutorial/9-testing.md) | The same schedule every time |
+| [9. Timers by key](tutorial/9-watchdog.md) | Timeouts that are set again and again, or cancelled |
+| [10. Testing](tutorial/10-testing.md) | The same schedule every time |
 
 You need Blood 0.0.23 (`just setup`). Run the programs from the top folder of the repository.
 

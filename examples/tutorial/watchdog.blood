@@ -1,0 +1,61 @@
+/// Tutorial 9: a timer that is set again and again, by key.
+namespace leikari_examples.tutorial.watchdog
+
+@derive(Copy)
+enum Msg { Reading(u64), Report, Silence { generation: u64 } }
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// Arms the watch, or arms it anew, and gives its number.
+fn watch(timers: leikari.TimerDriver<str, ()>) -> Option<u64> needs { std.sys.Clock } {
+    timers.after("silence", std.time.millis(200), ())
+}
+
+/// Expects a reading every 200 ms. The state is the number of the last arming.
+fn watchdog(mailbox: std.sync.Channel<Msg>, timers: leikari.TimerDriver<str, ()>) -> leikari.Exit needs { std.sys.Clock, std.sys.Stdio } {
+    leikari.run(mailbox, .{ max_restarts: 1 },
+        { =>
+            say("watching")
+            watch(timers)
+        },
+        { (mut armed: Option<u64>, move m: Msg) -> leikari.Step =>
+            match m {
+                .Reading(n) => {
+                    say("reading $n")
+                    armed = watch(timers)
+                },
+                .Report => {
+                    say("a long report")
+                    std.sys.Clock.sleep(std.time.millis(600))
+                },
+                .Silence { generation } => {
+                    if armed == .Some(generation) { return leikari.Step.Crash { reason: "silence" } }
+                    say("an old timer, ignored")
+                },
+            }
+            leikari.Step.Continue
+        })
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let mailbox = std.sync.Channel.new<Msg>(8)
+        let refused = std.sync.Channel.new<Msg>(8)
+        let timers = leikari.TimerDriver.new<str, ()>(8)
+        for m in [Msg.Reading(1), .Report, .Reading(2)] { let _ = mailbox.send(m) }
+        let report = scope {
+            let driver = fork {
+                timers.run(mailbox, refused, { (move f: leikari.Fired<str, ()>) -> Msg => Msg.Silence { generation: f.generation } })
+            }
+            let actor = fork { watchdog(mailbox, timers) }
+            say("ended: ${std.tasks.Task.join_ok(move actor)}")
+            // The driver last: until then the actor may need it.
+            timers.close()
+            std.tasks.Task.join_ok(move driver)
+        }
+        say("driver: ${report.end}, still armed: ${report.pending}")
+        leikari.TimerDriver.release(move timers)
+        std.sync.Channel.release(move mailbox)
+        std.sync.Channel.release(move refused)
+    }
+}

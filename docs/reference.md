@@ -154,5 +154,7 @@ The driver never waits for the destination. A message for which there is no room
 | Starting a child under a number that is still in use | A trap | Join the old one first |
 | Asking an inner group for crashes or `busy` | It has none | Ask the outermost group |
 | Acting on every `Fired` | A timer that was cancelled or replaced seems to fire | Compare its `generation` with the last one |
+| Not arming in `init` | After a crash an old timer goes on, and the new state ignores it | Arm or cancel every key in `init` |
+| Closing the `TimerDriver` before its actor has ended | `after` gives `.None`, and no timeout comes | Join the actor, then `close` |
 | Never reading `refused` | Memory grows while a timer repeats and its destination is full | Read it, or use `every` only where somebody listens |
 | Two actors that `ask` each other | Both wait until the deadline | Let one side `send` |

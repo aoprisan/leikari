@@ -32,7 +32,7 @@ It brings [sponn](https://github.com/aoprisan/spoon) along, a small package for 
 
 ## Learn it
 
-- [Tutorial](docs/README.md#tutorial): nine short lessons, each with a program you can run
+- [Tutorial](docs/README.md#tutorial): ten short lessons, each with a program you can run
 - [Visual guide](docs/visual/index.html): crash actors in the browser and see what the others do (download the file and open it)
 - [Reference](docs/reference.md): every public call, and the usual mistakes
 

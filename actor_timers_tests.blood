@@ -1,0 +1,306 @@
+/// Keyed timers in the hands of an actor: what a crash, a restart and a shutdown do to them.
+namespace leikari.actor_timers_tests
+
+const MS: u64 = 1000000
+
+fn after_ms(n: u64) -> std.time.Duration { std.time.nanos(n * MS) }
+
+@derive(Copy, Eq, Show)
+enum Msg { Reading, Slow { ms: u64 }, Boom, Fired { key: u64, generation: u64 } }
+
+/// What the actor noted: `(time in ms, what)`.
+@derive(Copy, Eq, Show)
+enum Note { Init, Silence, Tick, Stale(u64) }
+
+const SILENCE: u64 = 1
+const TICK: u64 = 2
+
+fn wrap(f: leikari.Fired<u64, ()>) -> Msg { .Fired { key: f.key, generation: f.generation } }
+
+@derive(Copy)
+struct State { silence: Option<u64>, tick: Option<u64> }
+
+/// Times the actor sets: `limit` ms without a reading, and a tick every `period` ms, if not 0.
+@derive(Copy)
+struct Plan { limit: u64, period: u64 }
+
+fn start(t: leikari.TimerDriver<u64, ()>, p: Plan) -> State needs { std.sys.Clock } {
+    let silence: Option<u64> = if p.limit > 0 { t.after(SILENCE, after_ms(p.limit), ()) } else { .None }
+    let tick: Option<u64> = if p.period > 0 { t.every(TICK, after_ms(p.period), .FixedRate, ()) } else { .None }
+    State { silence, tick }
+}
+
+fn note(log: std.sync.Channel<(u64, Note)>, n: Note) needs { std.sys.Clock } { let _ = log.send((std.sys.Clock.now() / MS, n)) }
+
+fn handle(t: leikari.TimerDriver<u64, ()>, p: Plan, log: std.sync.Channel<(u64, Note)>, mut s: State, m: Msg) -> leikari.Step needs { std.sys.Clock } {
+    match m {
+        .Reading => { s.silence = t.after(SILENCE, after_ms(p.limit), ()) },
+        .Slow { ms } => std.sys.Clock.sleep(after_ms(ms)),
+        .Boom => { return leikari.Step.Crash { reason: "boom" } },
+        .Fired { key, generation } => {
+            let current = if key == SILENCE { s.silence } else { s.tick }
+            note(log, if current != .Some(generation) { Note.Stale(key) } else if key == SILENCE { Note.Silence } else { Note.Tick })
+        },
+    }
+    leikari.Step.Continue
+}
+
+struct Outcome { exit: leikari.Exit, end: leikari.TimerEnd, pending: u64, notes: Vec<(u64, Note)>, unread: Vec<Msg> }
+
+/// One actor with one driver. `body` has the mailbox. Afterwards the mailbox is closed, and the driver
+/// when the actor has ended.
+fn with_actor(p: Plan, policy: leikari.Policy, body: |std.sync.Channel<Msg>| -> () from {}) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } {
+    let t = leikari.TimerDriver.new<u64, ()>(4)
+    let mailbox = std.sync.Channel.new<Msg>(0)
+    let refused = std.sync.Channel.new<Msg>(0)
+    let log = std.sync.Channel.new<(u64, Note)>(0)
+    let (exit, report) = scope {
+        let driver = fork { t.run(mailbox, refused, { (move f: leikari.Fired<u64, ()>) -> Msg => wrap(f) }) }
+        let actor = fork {
+            leikari.run(mailbox, policy, { => note(log, .Init); start(t, p) },
+                { (mut s: State, move m: Msg) -> leikari.Step => handle(t, p, log, mut s, m) })
+        }
+        body(mailbox)
+        std.sync.Channel.close(mailbox)
+        let exit = std.tasks.Task.join_ok(move actor)
+        t.close()
+        (move exit, std.tasks.Task.join_ok(move driver))
+    }
+    leikari.TimerDriver.release(move t)
+    std.sync.Channel.release(move refused)
+    Outcome {
+        exit: move exit, end: report.end, pending: report.pending,
+        notes: std.sync.Channel.into_vec(move log), unread: std.sync.Channel.into_vec(move mailbox),
+    }
+}
+
+fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(after_ms(ms)) }
+
+@tag("vm")
+test "a timer that was due while the handler was busy is told by its number" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let o = with_actor(.{ limit: 10, period: 0 }, .{}, { (mailbox: std.sync.Channel<Msg>) -> () =>
+            nap(5)
+            let _ = mailbox.send(.Reading)
+            let _ = mailbox.send(.Slow { ms: 30 })
+            nap(1)
+            // Before the timer is due at 15, so it is handled first, at 35.
+            let _ = mailbox.send(.Reading)
+            nap(60)
+        })
+        assert o.notes == [(0, Note.Init), (35, .Stale(SILENCE)), (45, .Silence)]
+    }
+}
+
+@tag("vm")
+test "after a crash init arms the same keys again, and the old numbers count no more" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let o = with_actor(.{ limit: 0, period: 10 }, .{ backoff: std.time.millis(25) }, { (mailbox: std.sync.Channel<Msg>) -> () =>
+            nap(12)
+            let _ = mailbox.send(.Boom)
+            nap(50)
+        })
+        // During the backoff, from 12 to 37, the old timer sends at 20 and 30. The new one starts at 37.
+        assert o.notes == [(0, Note.Init), (10, .Tick), (37, .Init), (37, .Stale(TICK)), (37, .Stale(TICK)), (47, .Tick), (57, .Tick)]
+        assert o.exit == .Closed { restarts: 1 }
+        // One timer, not one for each life.
+        assert o.pending == 1
+    }
+}
+
+@tag("vm")
+test "a timer that init does not arm again survives the crash" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let t = leikari.TimerDriver.new<u64, ()>(4)
+        let mailbox = std.sync.Channel.new<Msg>(0)
+        let refused = std.sync.Channel.new<Msg>(0)
+        let log = std.sync.Channel.new<(u64, Note)>(0)
+        let p = Plan { limit: 10, period: 0 }
+        scope {
+            let driver = fork { t.run(mailbox, refused, { (move f: leikari.Fired<u64, ()>) -> Msg => wrap(f) }) }
+            let actor = fork {
+                leikari.run(mailbox, .{ backoff: std.time.nanos(0) }, { => State { silence: .None, tick: .None } },
+                    { (mut s: State, move m: Msg) -> leikari.Step => handle(t, p, log, mut s, m) })
+            }
+            let _ = mailbox.send(.Reading)
+            nap(5)
+            let _ = mailbox.send(.Boom)
+            nap(20)
+            std.sync.Channel.close(mailbox)
+            let _ = std.tasks.Task.join_ok(move actor)
+            t.close()
+            let _ = std.tasks.Task.join_ok(move driver)
+        }
+        leikari.TimerDriver.release(move t)
+        std.sync.Channel.release(move mailbox)
+        std.sync.Channel.release(move refused)
+        assert std.sync.Channel.into_vec(move log) == [(10, Note.Stale(SILENCE))]
+    }
+}
+
+@tag("vm")
+test "in a group a timer that fires after the child has ended stays in the mailbox" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let t = leikari.TimerDriver.new<u64, ()>(4)
+        let mailbox = std.sync.Channel.new<Msg>(0)
+        let refused = std.sync.Channel.new<Msg>(0)
+        let log = std.sync.Channel.new<(u64, Note)>(0)
+        let g = leikari.Group.new(.OneForOne, .{}, 1)
+        let p = Plan { limit: 0, period: 100 }
+        let (exit, report) = scope {
+            let driver = fork { t.run(mailbox, refused, { (move f: leikari.Fired<u64, ()>) -> Msg => wrap(f) }) }
+            let actor = fork {
+                g.run(0, mailbox, { => note(log, .Init); start(t, p) },
+                    { (mut s: State, move m: Msg) -> leikari.Step => handle(t, p, log, mut s, m) })
+            }
+            nap(150)
+            // A restart on request builds new state, so it arms anew too.
+            assert g.restart(0)
+            nap(120)
+            g.shutdown()
+            let exit = std.tasks.Task.join_ok(move actor)
+            nap(100)
+            t.close()
+            (move exit, std.tasks.Task.join_ok(move driver))
+        }
+        leikari.TimerDriver.release(move t)
+        leikari.Group.release(move g)
+        std.sync.Channel.release(move refused)
+        assert exit == .Shutdown { restarts: 1 }
+        let notes = std.sync.Channel.into_vec(move log)
+        // The child looks for a restart every 5 ms.
+        assert notes.map { n => n.1 } == [Note.Init, .Tick, .Init, .Tick]
+        assert notes[2].0 >= 150 && notes[2].0 <= 155 && notes[3].0 == notes[2].0 + 100
+        assert std.sync.Channel.into_vec(move mailbox) == [Msg.Fired { key: TICK, generation: 2 }]
+        assert report.end == .Closed && report.pending == 1
+    }
+}
+
+@tag("vm")
+test "an actor outlives its driver, and only its timers are gone" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let t = leikari.TimerDriver.new<u64, ()>(1)
+        let mailbox = std.sync.Channel.new<Msg>(0)
+        let refused = std.sync.Channel.new<Msg>(0)
+        let log = std.sync.Channel.new<(u64, Note)>(0)
+        let p = Plan { limit: 10, period: 10 }
+        let exit = scope {
+            let driver = fork { t.run(mailbox, refused, { (move f: leikari.Fired<u64, ()>) -> Msg => wrap(f) }) }
+            let actor = fork {
+                leikari.run(mailbox, .{}, { => note(log, .Init); start(t, p) },
+                    { (mut s: State, move m: Msg) -> leikari.Step => handle(t, p, log, mut s, m) })
+            }
+            nap(5)
+            t.close()
+            let _ = std.tasks.Task.join_ok(move driver)
+            for m in [Msg.Reading, .Boom, .Reading, .Reading] { let _ = mailbox.send(m) }
+            std.sync.Channel.close(mailbox)
+            std.tasks.Task.join_ok(move actor)
+        }
+        leikari.TimerDriver.release(move t)
+        std.sync.Channel.release(move mailbox)
+        std.sync.Channel.release(move refused)
+        assert exit == .Closed { restarts: 1 }
+        assert std.sync.Channel.into_vec(move log).map { n => n.1 } == [Note.Init, .Init]
+    }
+}
+
+/// When a watch of `limit` has to go off, given when readings and crashes happen, all without backoff.
+fn alarms(events: Vec<u64>, limit: u64, end: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let last: u64 = 0
+    for at in events {
+        if at - last > limit { out.push(last + limit) }
+        last = at
+    }
+    if end - last > limit { out.push(last + limit) }
+    out
+}
+
+@tag("vm")
+test "a watch goes off after every silence and at no other time" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rng = std.rand.seeded(seed)
+        let events: Vec<u64> = []
+        let crashes: Vec<bool> = []
+        let at: u64 = 0
+        for _ in 0u64..40 {
+            // Never exactly the limit of 10, where either may come first.
+            let gap = 1 + rng.below(18)
+            at += if gap == 10 { 11 } else { gap }
+            events.push(at)
+            crashes.push(rng.below(4) == 0)
+        }
+        let end = at + 15
+        let policy = leikari.Policy { max_restarts: 100, backoff: std.time.nanos(0) }
+        let o = with_actor(.{ limit: 10, period: 0 }, policy, { (mailbox: std.sync.Channel<Msg>) -> () =>
+            let now: u64 = 0
+            for i in 0..events.len() {
+                nap(events[i] - now)
+                now = events[i]
+                let _ = mailbox.send(if crashes[i] { Msg.Boom } else { Msg.Reading })
+            }
+            nap(end - now)
+        })
+        let heard = o.notes.filter { n => n.1 == .Silence }.map { n => n.0 }
+        assert heard == alarms(events, 10, end)
+        assert o.notes.filter { n => n.1 == .Stale(SILENCE) }.is_empty()
+        assert o.pending == 0
+    }
+}
+
+test "no watch goes off early while readings come, on real threads" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let t = leikari.TimerDriver.new<u64, ()>(4)
+        let mailbox = std.sync.Channel.new<Msg>(64)
+        let refused = std.sync.Channel.new<Msg>(0)
+        let (early, heard) = scope {
+            let driver = fork { t.run(mailbox, refused, { (move f: leikari.Fired<u64, ()>) -> Msg => wrap(f) }) }
+            let actor = fork {
+                let early: u64 = 0
+                let heard: u64 = 0
+                let armed: Option<u64> = .None
+                let since: u64 = 0
+                let readings: u64 = 0
+                let _ = leikari.run(mailbox, .{}, { => () }, { (mut _s: (), move m: Msg) -> leikari.Step =>
+                    match m {
+                        .Fired { generation, .. } => {
+                            if armed == .Some(generation) {
+                                heard += 1
+                                if std.sys.Clock.now() < since + MS / 5 { early += 1 }
+                                if readings == 3000 { return leikari.Step.Stop }
+                            }
+                        },
+                        _ => {
+                            readings += 1
+                            since = std.sys.Clock.now()
+                            armed = t.after(SILENCE, std.time.nanos(MS / 5), ())
+                        },
+                    }
+                    leikari.Step.Continue
+                })
+                (early, heard)
+            }
+            for i in 0u64..3000 {
+                let _ = mailbox.send(.Reading)
+                if i % 50 == 0 { std.sys.Clock.sleep(std.time.nanos(1000 * (190 + i % 30))) }
+            }
+            let seen = std.tasks.Task.join_ok(move actor)
+            t.close()
+            let _ = std.tasks.Task.join_ok(move driver)
+            seen
+        }
+        leikari.TimerDriver.release(move t)
+        std.sync.Channel.release(move mailbox)
+        // With a full mailbox a timer goes here. The last one finds it empty.
+        std.sync.Channel.release(move refused)
+        assert early == 0
+        assert heard >= 1
+    }
+}

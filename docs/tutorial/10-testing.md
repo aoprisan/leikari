@@ -1,5 +1,5 @@
 <!-- program: examples/tutorial/testing_tests.blood -->
-# 9. Testing
+# 10. Testing
 
 Actors run at the same time, so a test can pass a hundred times and then fail. Blood can run the same program on a simulated scheduler and clock instead, where a *seed* decides who goes next. A failure then happens again every time you use its seed.
 

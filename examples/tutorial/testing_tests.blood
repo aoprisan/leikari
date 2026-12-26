@@ -1,4 +1,4 @@
-/// Tutorial 9: the same schedule every time.
+/// Tutorial 10: the same schedule every time.
 namespace leikari_examples.tutorial.testing_tests
 
 const MS: u64 = 1000000
