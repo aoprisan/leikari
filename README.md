@@ -114,6 +114,52 @@ store: Exit.Shutdown { restarts: 0 }
 device: Exit.Shutdown { restarts: 3 }, with 1 poll not fired
 ```
 
+## Example: noticing that the other side is gone
+
+[`examples/connection.blood`](examples/connection.blood) uses a `TimerDriver`. After 100 ms of silence the link asks for a sign of life. If no answer comes within 50 ms, it crashes, waits a little longer each time, and connects anew. The device is pretend.
+
+```sh
+just connection
+```
+
+```text
+201 ms: quiet, are you there?
+251 ms: no answer
+279 ms: connecting
+329 ms: no answer
+400 ms: connecting
+400 ms: connected
+400 ms: reading 23
+```
+
+[A test](examples/connection_tests.blood) runs the same program on a simulated clock and compares every time exactly.
+
+## What do many timers cost?
+
+`just timer-bench`, on a 4-CPU cloud VM (Xeon, 2.3 GHz, Linux). Nanoseconds for each timer, median of five runs. `KeyedTimers` is the core alone, `TimerDriver` includes the way to its thread and back.
+
+| | armed | arm | arm again | cancel | fire |
+|---|---:|---:|---:|---:|---:|
+| `KeyedTimers` | 10 | 36 | 23 | 23 | 33 |
+| `KeyedTimers` | 1,000 | 33 | 23 | 24 | 70 |
+| `KeyedTimers` | 100,000 | 66 | 56 | 49 | 216 |
+| `TimerDriver` | 10 | 2322 | 2322 | 2307 | 18080 |
+| `TimerDriver` | 1,000 | 207 | 212 | 131 | 923 |
+| `TimerDriver` | 100,000 | 294 | 357 | 376 | 985 |
+
+How late 1,000 further timers were, 1 ms apart, in microseconds:
+
+| armed | median | 99% within | worst | threads |
+|---:|---:|---:|---:|---:|
+| 10 | 155 | 294 | 1011 | 3 |
+| 1,000 | 156 | 285 | 330 | 3 |
+| 100,000 | 178 | 306 | 353 | 3 |
+
+- With 10 timers most of the time goes into waking threads, shared by only 10. These rows differ by a factor of two or more from run to run.
+- **Timers that are due together come one after the other**, about 1 µs apart. So the last of 100,000 is about 0.1 s late.
+- The number of armed timers hardly changes how late one is. The worst case is up to the operating system: another run had 2.9 ms.
+- The process has 1 thread before any driver runs and 3 with one, however many timers there are.
+
 ## One thread each, or a pool?
 
 `just bench`, nanoseconds per message, median of five runs, on a 4-CPU cloud VM (Xeon, 2.1 GHz, Linux). The handlers do almost nothing, so this is overhead only. Expect other numbers elsewhere.
@@ -146,6 +192,8 @@ So the pool is for many actors, and for actors that mostly send to each other. U
 
 ```sh
 just ci          # check and test
+just connection  # the connection with timeouts
+just timer-bench # what many timers cost
 just docs        # the tutorial's code and output against the real programs
 just seeds 500   # every schedule test under 500 interleavings
 ```

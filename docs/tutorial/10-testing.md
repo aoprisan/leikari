@@ -50,5 +50,6 @@ The simulated scheduler switches only at certain points, so keep a few tests wit
 ## Where to go from here
 
 - [`examples/device.blood`](../../examples/device.blood) puts timers, a group, `ask` and backoff together.
+- [`examples/connection.blood`](../../examples/connection.blood) uses timers by key for timeouts, and [its test](../../examples/connection_tests.blood) checks every time exactly.
 - The [reference](../reference.md) lists every call and the usual mistakes.
 - The [design decisions](../adr) say why things are as they are.

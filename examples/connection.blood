@@ -1,0 +1,166 @@
+/// A connection that notices when the other side is gone, with timers by key.
+///
+/// The link actor has two timers, as many protocols do. `Quiet` runs out when nothing has come for a
+/// while: then the link asks for a sign of life. `Answer` runs out when a question stays unanswered:
+/// then the link crashes, waits a little longer each time, and connects anew.
+///
+/// The device is pretend. It answers one question and falls silent, does not answer the next
+/// connection at all, and is well from the third on.
+namespace leikari_examples.connection
+
+@derive(Copy, Eq, Hash)
+enum Key { Answer, Quiet }
+
+/// What the link hears. Frames carry the number of their connection, as one may still be on its way
+/// when the link has given that connection up.
+@derive(Copy)
+enum LinkMsg { Up { line: u64 }, Reading { line: u64, value: u64 }, Alive { line: u64 }, Timer { key: Key, generation: u64 } }
+
+@derive(Copy)
+enum DeviceMsg { Connect { line: u64 }, AreYouThere { line: u64 } }
+
+const QUIET: std.time.Duration = std.time.millis(100)
+const ANSWER: std.time.Duration = std.time.millis(50)
+
+struct Link { line: u64, answer: Option<u64>, quiet: Option<u64> }
+
+/// What happened, and when.
+struct Event { at: u64, what: str }
+
+/// Everything the link works with.
+struct Wires {
+    link: std.sync.Channel<LinkMsg>,
+    device: std.sync.Channel<DeviceMsg>,
+    refused: std.sync.Channel<LinkMsg>,
+    timers: leikari.TimerDriver<Key, ()>,
+    log: std.sync.Channel<Event>,
+}
+
+fn note(w: Wires, what: str) needs { std.sys.Clock } { let _ = w.log.send(Event { at: std.sys.Clock.now(), what: what.clone() }) }
+
+/// Sends a question and expects an answer in time.
+fn question(w: Wires, m: DeviceMsg) -> Option<u64> needs { std.sys.Clock } {
+    // A full mailbox is no different from a lost frame: no answer comes.
+    let _ = w.device.try_send(m)
+    w.timers.after(.Answer, ANSWER, ())
+}
+
+fn connect(w: Wires, line: u64) -> Link needs { std.sys.Clock } {
+    note(w, "connecting")
+    // Both keys are set or cancelled here, so none is left from before a crash.
+    let _ = w.timers.cancel(.Quiet)
+    Link { line, answer: question(w, .Connect { line }), quiet: .None }
+}
+
+fn hear(w: Wires, mut l: Link, m: LinkMsg) -> leikari.Step needs { std.sys.Clock } {
+    match m {
+        .Timer { key: .Answer, generation } => {
+            if l.answer != .Some(generation) { return leikari.Step.Continue }
+            note(w, "no answer")
+            return leikari.Step.Crash { reason: "no answer" }
+        },
+        .Timer { key: .Quiet, generation } => {
+            if l.quiet != .Some(generation) { return leikari.Step.Continue }
+            note(w, "quiet, are you there?")
+            l.answer = question(w, .AreYouThere { line: l.line })
+            return leikari.Step.Continue
+        },
+        .Up { line } | .Reading { line, .. } | .Alive { line } => { if line != l.line { return leikari.Step.Continue } },
+    }
+    match m {
+        .Up { .. } => note(w, "connected"),
+        .Reading { value, .. } => note(w, "reading $value"),
+        _ => note(w, "it is"),
+    }
+    // Any sign of life will do.
+    if l.answer is .Some(_) {
+        let _ = w.timers.cancel(.Answer)
+        l.answer = .None
+    }
+    l.quiet = w.timers.after(.Quiet, QUIET, ())
+    leikari.Step.Continue
+}
+
+/// The pretend device. `well` hears when it has answered on its third connection.
+fn device(w: Wires, well: std.sync.Latch) -> leikari.Exit needs { std.sys.Clock } {
+    let answers: u64 = 0
+    leikari.run(w.device, .{}, { => () }, { (mut _s: (), move m: DeviceMsg) -> leikari.Step =>
+        match m {
+            .Connect { line } => if line != 2 {
+                let _ = w.link.send(.Up { line })
+                let _ = w.link.send(.Reading { line, value: 20 + line })
+            },
+            .AreYouThere { line } => {
+                answers += 1
+                if answers != 2 { let _ = w.link.send(.Alive { line }) }
+                if line == 3 { well.count_down() }
+            },
+        }
+        leikari.Step.Continue
+    })
+}
+
+struct End { link: leikari.Exit, timers: leikari.TimerEnd, refused: u64 }
+
+/// Runs it all until the third connection has proven well. `heed` gets each event as it happens.
+fn play(policy: leikari.Policy, heed: |Event| -> ()) -> End needs { std.sys.Clock, std.tasks.Tasks } {
+    let w = Wires {
+        link: std.sync.Channel.new<LinkMsg>(16), device: std.sync.Channel.new<DeviceMsg>(4),
+        refused: std.sync.Channel.new<LinkMsg>(16), timers: leikari.TimerDriver.new<Key, ()>(8), log: std.sync.Channel.new<Event>(64),
+    }
+    let well = std.sync.Latch.new(1)
+    let (link, timers) = scope {
+        let driver = fork {
+            w.timers.run(w.link, w.refused, { (move f: leikari.Fired<Key, ()>) -> LinkMsg => LinkMsg.Timer { key: f.key, generation: f.generation } })
+        }
+        let far = fork { device(w, well) }
+        let near = fork {
+            let line: u64 = 0
+            let exit = leikari.run(w.link, policy, { => line += 1; connect(w, line) },
+                { (mut l: Link, move m: LinkMsg) -> leikari.Step => hear(w, mut l, m) })
+            std.sync.Channel.close(w.log)
+            exit
+        }
+        // Closing its mailbox ends the link, whether it is waiting, busy or gone.
+        let hang_up = fork {
+            well.wait()
+            std.sync.Channel.close(w.link)
+        }
+        loop {
+            let e = try { w.log.recv()? } catch { std.sync.ChannelClosed {} => { break } }
+            heed(e)
+        }
+        // First the link, then what it needs.
+        let link = std.tasks.Task.join_ok(move near)
+        w.timers.close()
+        std.sync.Channel.close(w.device)
+        // A link that gave up leaves nobody to say that all is well.
+        well.count_down()
+        std.tasks.Task.join_ok(move hang_up)
+        let _ = std.tasks.Task.join_ok(move far)
+        (move link, std.tasks.Task.join_ok(move driver).end)
+    }
+    let Wires { link: a, device: b, refused, timers: t, log } = move w
+    std.sync.Channel.release(move a)
+    std.sync.Channel.release(move b)
+    std.sync.Channel.release(move log)
+    leikari.TimerDriver.release(move t)
+    End { link: move link, timers, refused: std.sync.Channel.into_vec(move refused).len() }
+}
+
+fn policy() -> leikari.Policy {
+    .{ max_restarts: 5, window: std.time.seconds(10), backoff: std.time.millis(50), max_backoff: std.time.seconds(1) }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        // Many links to one device must not all come back at once.
+        let policy = policy().jittered() ?? policy()
+        let from = std.sys.Clock.now()
+        let end = play(policy, { (e: Event) -> () => say("${(e.at - from) / 1000000} ms: ${e.what}") })
+        say("link: ${end.link}, timers: ${end.timers}, refused: ${end.refused}")
+        if end.link is .Closed { .. } { 0 } else { 1 }
+    }
+}

@@ -31,6 +31,10 @@ seeds count="200":
 example:
     blood run leikari_examples.device.main
 
+# A link that notices when its device falls silent, and connects anew
+connection:
+    blood run leikari_examples.connection.main
+
 # Thousands of actors push sand around: `just sandpile [SIDE] [lossy]`
 sandpile *args:
     blood run --release leikari_examples.sandpile.main -- {{args}}
@@ -38,3 +42,7 @@ sandpile *args:
 # One thread per actor against the pool (about half a minute)
 bench:
     blood run --release leikari_examples.bench.main
+
+# What 10, 1,000 and 100,000 keyed timers cost, and how late they are (about 15 seconds)
+timer-bench:
+    blood run --release leikari_examples.timer_bench.main

@@ -1,6 +1,6 @@
 # Plan
 
-Milestones 1 to 22 are done. Of 23, steps 1 to 4 are, and 24 is.
+Milestones 1 to 24 are done.
 
 1. **Harden the seed.** Review the API. Add tests for scope cancellation, a full mailbox, an `ask` that times out, and a late answer. Make `ask`'s timeout cover the send as well, or explain in an ADR why not.
 2. **Model the restart logic.** A `verify` model of crash, restart, give up and clock movement. Invariants: never more than `max_restarts` in a window, and `GaveUp` is final. Add a deliberately broken variant that the model must catch.
@@ -29,7 +29,7 @@ Milestones 1 to 22 are done. Of 23, steps 1 to 4 are, and 24 is.
     2. **Pure core.** Done: `keyed_timers.blood`, ADR 20.
     3. **Driver.** Done: `timer_driver.blood`, ADR 21.
     4. **Actor use.** Done: `actor_timers_tests.blood`, tutorial 9, ADR 23. Messages to self, idle calls and backoff existed already (milestone 6).
-    5. **Example and benchmark.** A device connection with a response timeout, a keepalive and backoff. 10, 1,000 and 100,000 armed timers.
+    5. **Example and benchmark.** Done: `examples/connection.blood`, with a response timeout, a keepalive and backoff. `examples/timer_bench.blood`, with 10, 1,000 and 100,000 armed timers. The numbers are in the README.
 24. **Durations.** Done: `std.time.Duration` in all public calls, before the first release (ADR 22).
 
 Out of scope: clustering, remote actors, persistence, hot reload, cron.

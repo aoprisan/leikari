@@ -1,0 +1,22 @@
+namespace leikari_examples.connection
+
+@tag("vm")
+test "the link asks, waits, backs off and connects at the exact times" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let seen: Vec<(u64, str)> = []
+        let end = play(policy(), { (e: Event) -> () => seen.push((e.at / 1000000, e.what.clone())) })
+        let want: Vec<(u64, str)> = [
+            (0, "connecting"), (0, "connected"), (0, "reading 21"),
+            (100, "quiet, are you there?"), (100, "it is"),
+            (200, "quiet, are you there?"), (250, "no answer"),
+            // 50 ms of backoff, then 100.
+            (300, "connecting"), (350, "no answer"),
+            (450, "connecting"), (450, "connected"), (450, "reading 23"),
+            (550, "quiet, are you there?"), (550, "it is"),
+        ]
+        assert seen == want
+        assert end.link == .Closed { restarts: 2 }
+        assert end.timers == .Closed && end.refused == 0
+    }
+}
