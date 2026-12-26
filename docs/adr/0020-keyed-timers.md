@@ -1,6 +1,6 @@
 # 20. Keyed timers: the core
 
-**Decision.** `KeyedTimers<K, M>` holds at most one timer for each key: `after`, `every`, `cancel`, and `pop_due(now)`, which gives one due timer at a time. It is a value with no clock, task or channel in it, and knows nothing of actors, so that it can become a package of its own. A driver that sends the messages comes next.
+**Decision.** `KeyedTimers<K, M>` holds at most one timer for each key: `after`, `every`, `cancel`, and `pop_due(now)`, which gives one due timer at a time. It is a value with no clock, task or channel in it, and knows nothing of actors, so that it can become a package of its own. `TimerDriver` (ADR 21) sends the messages.
 
 **Why.** A sleeping task holds a thread, so thousands of device timeouts need one place that keeps them all. `Timers` belongs to a single actor and cannot cancel.
 

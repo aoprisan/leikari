@@ -1,0 +1,177 @@
+/// One task that serves many timers, and sends a message to a channel when one is due. The rules
+/// are in `keyed_timers.blood`. Like that file, this one knows nothing of actors.
+namespace leikari
+
+/// What the driver is asked to do.
+enum Order<K, M> {
+    /// Times count from `at`, when the caller asked.
+    Arm { at: u64, key: K, generation: u64, delay: u64, again: Option<(u64, Repeat)>, msg: M },
+    Cancel { key: K },
+}
+
+/// Timers by key, at most one for each, served by one task in [[TimerDriver.run]]. Any task may
+/// arm and cancel them.
+///
+/// A timer fires at or after its time, never before, and may be late by any amount. This is not
+/// real-time: do not use it for a safety function or to control real equipment.
+///
+/// **A message can come too late.** Once it is in the destination, no `cancel` or new timer calls
+/// it back. So every arming has a number: keep the last one for each key, and ignore a [[Fired]]
+/// whose `generation` is another.
+///
+/// If several tasks arm the same key, the order in which the driver hears of it decides, and the
+/// numbers need not follow that order. It is simpler to let one task own a key.
+pub struct TimerDriver<K, M> {
+    priv orders: std.sync.Channel<Order<K, M>>,
+    priv last_generation: std.sync.Atomic<u64>,
+}
+
+/// Why a driver ended.
+@derive(Copy, Eq, Show)
+pub enum TimerEnd {
+    /// [[TimerDriver.close]] was called.
+    Closed,
+    /// The scope around it was cancelled.
+    Cancelled,
+    /// The destination was closed. The driver finds out when a timer is due.
+    NoDestination,
+}
+
+/// What a driver leaves behind.
+pub struct TimerReport<D> {
+    pub end: TimerEnd,
+    /// How many timers were still armed. They did not fire.
+    pub pending: u64,
+    /// Messages for which there was no room in the destination nor in the channel for refused
+    /// ones, oldest first.
+    pub left: Vec<D>,
+}
+
+/// Makes the timers. Up to `orders` requests may wait for the driver. Beyond that, `after`,
+/// `every` and `cancel` wait until it has taken one, which is soon, as it never waits for anybody.
+pub fn TimerDriver.new<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, M: std.Clone + std.Portable + std.Storable>(
+    orders: u64,
+) -> TimerDriver<K, M> requires orders > 0 {
+    TimerDriver { orders: std.sync.Channel.new<Order<K, M>>(orders), last_generation: std.sync.Atomic.new(0u64) }
+}
+
+/// Arms `key` to fire once, `delay_ns` from now, and gives the number of this arming. If `key` was
+/// armed, this replaces that timer. `.None` if the driver has ended or the caller's own scope was
+/// cancelled: then nothing was armed.
+pub fn TimerDriver.after<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, M: std.Clone + std.Portable + std.Storable>(
+    t: TimerDriver<K, M>, move key: K, delay_ns: u64, move msg: M,
+) -> Option<u64> needs { std.sys.Clock } {
+    t.arm(move key, delay_ns, .None, move msg)
+}
+
+/// Like [[TimerDriver.after]], but fires again and again, first after one period, until the timer
+/// is cancelled or replaced. All its messages have the same number. A period of 0 is a broken
+/// contract, and traps.
+///
+/// With `FixedDelay` the next period starts when a message was sent, not when its receiver was
+/// done with it.
+pub fn TimerDriver.every<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, M: std.Clone + std.Portable + std.Storable>(
+    t: TimerDriver<K, M>, move key: K, period_ns: u64, repeat: Repeat, move msg: M,
+) -> Option<u64> needs { std.sys.Clock } requires period_ns > 0 {
+    t.arm(move key, period_ns, .Some((period_ns, repeat)), move msg)
+}
+
+priv fn TimerDriver.arm<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, M: std.Clone + std.Portable + std.Storable>(
+    t: TimerDriver<K, M>, move key: K, delay: u64, again: Option<(u64, Repeat)>, move msg: M,
+) -> Option<u64> needs { std.sys.Clock } {
+    let generation = t.last_generation.fetch_add(1, .Relaxed) + 1
+    let at = std.sys.Clock.now()
+    let order: Order<K, M> = .Arm { at, key: move key, generation, delay, again, msg: move msg }
+    if t.orders.send(move order) is .Ok { .Some(generation) } else { .None }
+}
+
+/// Forgets the timer of `key`, if it has one. `false` if the driver has ended or the caller's own
+/// scope was cancelled. A message that was sent before still arrives.
+pub fn TimerDriver.cancel<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, M: std.Clone + std.Portable + std.Storable>(
+    t: TimerDriver<K, M>, move key: K,
+) -> bool {
+    t.orders.send(.Cancel { key: move key }) is .Ok
+}
+
+/// Ends the driver at once. What is still armed does not fire.
+pub fn TimerDriver.close<K, M>(t: TimerDriver<K, M>) { std.sync.Channel.close(t.orders) }
+
+/// Frees the timers once the driver has ended.
+pub fn TimerDriver.release<K: std.Portable + std.Storable, M: std.Portable + std.Storable>(move t: TimerDriver<K, M>) {
+    let TimerDriver { orders, .. } = move t
+    std.sync.Channel.release(move orders)
+}
+
+/// Serves the timers until [[TimerDriver.close]], until its scope is cancelled, or until
+/// `destination` is closed. Call it in a `fork`, and only once: afterwards nothing can be armed.
+///
+/// `wrap` makes the destination's kind of message out of a [[Fired]]. It must not wait.
+///
+/// The driver never waits for the destination. A message that finds it full or closed goes to
+/// `refused`, which you own and should read. If that is full or closed as well, the message is in
+/// the report. So none is lost, but memory grows for as long as a timer repeats and nobody reads.
+pub fn TimerDriver.run<
+    K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable,
+    M: std.Clone + std.Portable + std.Storable,
+    D: ?Discard + std.Portable + std.Storable,
+>(
+    t: TimerDriver<K, M>,
+    destination: std.sync.Channel<D>,
+    refused: std.sync.Channel<D>,
+    wrap: |move Fired<K, M>| -> D from {},
+) -> TimerReport<D> needs { std.sys.Clock } {
+    let timers = KeyedTimers.new<K, M>()
+    let left = Vec.new_linear<D>()
+    let end = TimerEnd.Closed
+    loop {
+        if t.orders.is_closed() { break }
+        if std.tasks.scope_cancelled() { end = .Cancelled; break }
+        // An order and a timer take turns, so neither starves the other.
+        let ordered = match move t.orders.try_recv() {
+            .Ok(order) => { obey(mut timers, move order); true },
+            .Err(_) => false,
+        }
+        let now = std.sys.Clock.now()
+        if move timers.pop_due(now) is .Some(fired) {
+            match move destination.try_send(wrap(move fired)) {
+                .Ok(_) => {},
+                .Err(.Full { item }) => set_aside(refused, mut left, move item),
+                .Err(.Closed { item }) => {
+                    set_aside(refused, mut left, move item)
+                    end = .NoDestination
+                    break
+                },
+            }
+            continue()
+        }
+        if ordered { continue() }
+        let wait = match timers.next_due() { .Some(due) => due - now, .None => std.u64.MAX }
+        match move t.orders.recv_timeout(wait) {
+            .Ok(order) => obey(mut timers, move order),
+            .Err(why) => if why is .Closed {
+                if !t.orders.is_closed() { end = .Cancelled }
+                break
+            },
+        }
+        continue()
+    }
+    // Nobody may wait for a driver that is gone.
+    std.sync.Channel.close(t.orders)
+    TimerReport { end, pending: timers.len(), left: move left }
+}
+
+fn obey<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, M: std.Clone + std.Portable + std.Storable>(
+    mut timers: KeyedTimers<K, M>, move order: Order<K, M>,
+) {
+    match move order {
+        .Arm { at, key, generation, delay, again, msg } => timers.arm(at, move key, generation, delay, again, move msg),
+        .Cancel { key } => { let _ = timers.cancel(key) },
+    }
+}
+
+fn set_aside<D: ?Discard + std.Portable + std.Storable>(refused: std.sync.Channel<D>, mut left: Vec<D>, move msg: D) {
+    match move refused.try_send(move msg) {
+        .Ok(_) => {},
+        .Err(.Full { item } | .Closed { item }) => left.push_linear(move item),
+    }
+}

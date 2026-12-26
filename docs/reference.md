@@ -64,7 +64,27 @@ All times are in nanoseconds. The comments in the source say more: `blood show l
 | `Timers.after(t, delay_ns, msg)` | Sends the actor `msg` after the delay. Only that actor should call it |
 | `Timers.into_vec(t) -> Vec<M>` | What never fired, soonest first |
 
-**`KeyedTimers`** holds many timers by key, for a loop of your own. It has no clock: you say what time it is. Nothing sends its messages yet, you take them out.
+**`TimerDriver`** serves many timers by key on one thread. When one is due, it sends a message to a channel, such as an actor's mailbox. Any task may arm and cancel.
+
+| Call | What it does |
+|---|---|
+| `TimerDriver.new(orders)` | No timers. Up to `orders` requests may wait for the driver |
+| `TimerDriver.run(t, destination, refused, wrap) -> TimerReport` | Serves the timers. Call it once, in a `fork`. `wrap` turns a `Fired` into the destination's kind of message |
+| `TimerDriver.after(t, key, delay_ns, msg) -> Option<u64>` | Arms `key` once, and replaces its timer if it has one. Gives the generation, or `.None` if the driver has ended |
+| `TimerDriver.every(t, key, period_ns, repeat, msg) -> Option<u64>` | The same, again and again. The period must not be 0 |
+| `TimerDriver.cancel(t, key) -> bool` | Forgets the timer, if there is one. `false` if the driver has ended |
+| `TimerDriver.close(t)` | Ends the driver. What is still armed does not fire |
+| `TimerDriver.release(t)` | Frees it afterwards |
+
+The driver never waits for the destination. A message for which there is no room goes to `refused`, a channel of yours. Read it: a timer that repeats goes on filling it.
+
+**`TimerReport`** has `end`, `pending` (how many timers were still armed) and `left` (messages for which `refused` had no room either). **`TimerEnd`** is `Closed`, `Cancelled` or `NoDestination` (the destination was closed).
+
+**`Repeat`**: `FixedRate` stays on its grid. `FixedDelay` counts from when the last message was sent, not from when it was handled.
+
+**`Fired`** has `key`, `generation`, `due`, `missed` and `msg`. `missed` counts the ticks of a fixed rate that were left out. **A message may already be queued when its timer is cancelled or replaced**, so compare `generation` with that of your last arming.
+
+**`KeyedTimers`** is the same without the task, for a loop of your own. It has no clock: you say what time it is, and take the messages out.
 
 | Call | What it does |
 |---|---|
@@ -75,10 +95,6 @@ All times are in nanoseconds. The comments in the source say more: `blood show l
 | `KeyedTimers.next_due(t) -> Option<u64>` | When to look again |
 | `KeyedTimers.pop_due(t, now) -> Option<Fired<K, M>>` | One timer that is due. Call it until it gives `.None` |
 | `KeyedTimers.len(t) -> u64` | How many keys are armed |
-
-**`Repeat`**: `FixedRate` stays on its grid. `FixedDelay` counts from when the last tick was taken out, not from when it was handled.
-
-**`Fired`** has `key`, `generation`, `due`, `missed` and `msg`. `missed` counts the ticks of a fixed rate that were left out. If you queue the messages, compare `generation` with that of your last arming: one that was cancelled or replaced may still be in the queue.
 
 ## Groups
 
@@ -135,4 +151,6 @@ All times are in nanoseconds. The comments in the source say more: `blood show l
 | Making mailboxes inside `run_group`'s `body` | Queued mail does not outlive a restart | Make them outside |
 | Starting a child under a number that is still in use | A trap | Join the old one first |
 | Asking an inner group for crashes or `busy` | It has none | Ask the outermost group |
+| Acting on every `Fired` | A timer that was cancelled or replaced seems to fire | Compare its `generation` with the last one |
+| Never reading `refused` | Memory grows while a timer repeats and its destination is full | Read it, or use `every` only where somebody listens |
 | Two actors that `ask` each other | Both wait until the deadline | Let one side `send` |

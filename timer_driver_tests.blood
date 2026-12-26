@@ -1,0 +1,328 @@
+namespace leikari.timer_driver_tests
+
+const MS: u64 = 1000000
+
+fn serve(t: leikari.TimerDriver<u64, u64>, out: std.sync.Channel<leikari.Fired<u64, u64>>, refused: std.sync.Channel<leikari.Fired<u64, u64>>) -> leikari.TimerReport<leikari.Fired<u64, u64>> needs { std.sys.Clock } {
+    t.run(out, refused, { (move f: leikari.Fired<u64, u64>) -> leikari.Fired<u64, u64> => f })
+}
+
+/// Waits for the next message. `.None` once the channel is closed and empty.
+fn read(ch: std.sync.Channel<leikari.Fired<u64, u64>>) -> Option<leikari.Fired<u64, u64>> { try ch.recv() }
+
+fn nap(ns: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ns)) }
+
+/// Runs `body` next to a driver, then closes it. Gives the report, what arrived and what was refused.
+fn with_driver(
+    room: u64, spare: u64, body: |leikari.TimerDriver<u64, u64>, std.sync.Channel<leikari.Fired<u64, u64>>| -> () from {},
+) -> (leikari.TimerReport<leikari.Fired<u64, u64>>, Vec<leikari.Fired<u64, u64>>, Vec<leikari.Fired<u64, u64>>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let t = leikari.TimerDriver.new<u64, u64>(4)
+    let out = std.sync.Channel.new<leikari.Fired<u64, u64>>(room)
+    let refused = std.sync.Channel.new<leikari.Fired<u64, u64>>(spare)
+    let report = scope {
+        let driver = fork { serve(t, out, refused) }
+        body(t, out)
+        t.close()
+        std.tasks.Task.join_ok(move driver)
+    }
+    leikari.TimerDriver.release(move t)
+    (move report, std.sync.Channel.into_vec(move out), std.sync.Channel.into_vec(move refused))
+}
+
+@tag("vm")
+test "an earlier timer, a replaced one and a cancelled one" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (report, got, refused) = with_driver(0, 0, { (t: leikari.TimerDriver<u64, u64>, _out: std.sync.Channel<leikari.Fired<u64, u64>>) -> () =>
+            let _ = t.after(1, 300, 10)
+            let _ = t.after(2, 400, 20)
+            let _ = t.after(3, 90, 30)
+            let _ = t.cancel(9)
+            nap(50)
+            let _ = t.after(4, 20, 40)
+            let _ = t.after(2, 100, 21)
+            let _ = t.cancel(3)
+            nap(1000)
+            let _ = t.after(5, 60, 50)
+        })
+        // Without the times, `due` says enough: the clock is virtual.
+        assert got == [
+            leikari.Fired { key: 4, generation: 4, due: 70, missed: 0, msg: 40 },
+            leikari.Fired { key: 2, generation: 5, due: 150, missed: 0, msg: 21 },
+            leikari.Fired { key: 1, generation: 1, due: 300, missed: 0, msg: 10 },
+        ]
+        assert refused.is_empty() && report.left.is_empty()
+        assert report.end == .Closed
+    }
+}
+
+/// A random script against a driver, and what the core does if it is asked at just the right times.
+fn script(seed: u64) -> (Vec<(u64, leikari.Fired<u64, u64>)>, Vec<(u64, leikari.Fired<u64, u64>)>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let rng = std.rand.seeded(seed)
+    let t = leikari.TimerDriver.new<u64, u64>(2)
+    let core = leikari.KeyedTimers.new<u64, u64>()
+    let out = std.sync.Channel.new<leikari.Fired<u64, u64>>(0)
+    let refused = std.sync.Channel.new<leikari.Fired<u64, u64>>(0)
+    let want: Vec<(u64, leikari.Fired<u64, u64>)> = []
+    let got = scope {
+        let driver = fork { serve(t, out, refused) }
+        // Notes when each message came.
+        let reader = fork {
+            let seen: Vec<(u64, leikari.Fired<u64, u64>)> = []
+            while read(out) is .Some(f) { seen.push((std.sys.Clock.now(), f)) }
+            seen
+        }
+        for step in 0u64..60 {
+            let now = std.sys.Clock.now()
+            let key = rng.below(5)
+            match rng.below(4) {
+                0 | 1 => {
+                    let delay = 100 * (1 + rng.below(9))
+                    if t.after(key, delay, step) != .Some(core.after(now, key, delay, step)) { break }
+                }
+                2 => {
+                    let period = 100 * (1 + rng.below(4))
+                    let repeat = if rng.below(2) == 0 { leikari.Repeat.FixedRate } else { leikari.Repeat.FixedDelay }
+                    if t.every(key, period, repeat, step) != .Some(core.every(now, key, period, repeat, step)) { break }
+                }
+                _ => { let _ = t.cancel(key); let _ = core.cancel(key) }
+            }
+            // The step's number is in the last two digits of all its deadlines, so that nothing is
+            // due while the script does something, and no two timers are due together.
+            let until = now + 1 + 100 * rng.below(6)
+            while core.next_due() is .Some(at) {
+                if at > until { break }
+                if core.pop_due(at) is .Some(f) { want.push((at, f)) }
+            }
+            nap(until - now)
+        }
+        t.close()
+        let _ = std.tasks.Task.join_ok(move driver)
+        std.sync.Channel.close(out)
+        std.tasks.Task.join_ok(move reader)
+    }
+    leikari.TimerDriver.release(move t)
+    std.sync.Channel.release(move out)
+    std.sync.Channel.release(move refused)
+    (got, want)
+}
+
+@tag("vm")
+test "it sends what the core gives, at the exact time" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (got, want) = script(seed)
+        assert got == want
+        assert want.len() > 20
+    }
+}
+
+@tag("vm")
+test "what does not fit is refused, and what is refused twice is in the report" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (report, got, refused) = with_driver(2, 3, { (t: leikari.TimerDriver<u64, u64>, out: std.sync.Channel<leikari.Fired<u64, u64>>) -> () =>
+            let _ = t.every(1, 10, .FixedRate, 0)
+            nap(75)
+            // It still listens, and there is room again.
+            let _ = t.cancel(1)
+            let _ = out.try_recv()
+            let _ = t.after(2, 5, 0)
+            nap(20)
+        })
+        assert got.map { f => f.due } == [20, 80]
+        assert refused.map { f => f.due } == [30, 40, 50]
+        assert report.left.map { f => f.due } == [60, 70]
+        assert report.pending == 0
+    }
+}
+
+@tag("vm")
+test "a closed destination ends the driver, and nothing can be armed any more" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let after_end: Vec<bool> = []
+        let (report, got, refused) = with_driver(2, 0, { (t: leikari.TimerDriver<u64, u64>, out: std.sync.Channel<leikari.Fired<u64, u64>>) -> () =>
+            let _ = t.every(1, 10, .FixedRate, 0)
+            let _ = t.after(2, 500, 0)
+            std.sync.Channel.close(out)
+            nap(100)
+            after_end.push(t.after(3, 1, 0).is_none())
+            after_end.push(!t.cancel(2))
+        })
+        assert report.end == .NoDestination && report.pending == 2
+        assert got.is_empty()
+        assert refused.map { f => f.due } == [10]
+        assert after_end == [true, true]
+    }
+}
+
+@tag("vm")
+test "pending timers do not fire when it is closed" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (report, got, refused) = with_driver(0, 0, { (t: leikari.TimerDriver<u64, u64>, _out: std.sync.Channel<leikari.Fired<u64, u64>>) -> () =>
+            let _ = t.after(1, 100, 0)
+            let _ = t.every(2, 100, .FixedDelay, 0)
+            nap(50)
+        })
+        assert report.end == .Closed && report.pending == 2
+        assert got.is_empty() && refused.is_empty() && report.left.is_empty()
+    }
+}
+
+/// Cancels a driver's scope after `ns`. Gives how long that took and how many messages came.
+fn cancelled(ns: u64) -> (u64, u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let t = leikari.TimerDriver.new<u64, u64>(4)
+    let out = std.sync.Channel.new<leikari.Fired<u64, u64>>(0)
+    let refused = std.sync.Channel.new<leikari.Fired<u64, u64>>(0)
+    let start = std.sys.Clock.now()
+    scope {
+        let driver = fork { let _ = serve(t, out, refused) }
+        let _ = t.after(1, 60000 * MS, 0)
+        nap(ns)
+        std.tasks.Task.cancel(move driver)
+    }
+    let took = std.sys.Clock.now() - start
+    leikari.TimerDriver.release(move t)
+    std.sync.Channel.release(move refused)
+    (took, std.sync.Channel.into_vec(move out).len())
+}
+
+@tag("vm")
+test "cancelling the scope ends it at once" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert cancelled(50) == (50, 0) }
+}
+
+test "cancelling the scope ends it at once, on real threads" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let (took, came) = cancelled(20 * MS)
+        assert came == 0
+        // The timer is a minute away.
+        assert took < 20000 * MS
+    }
+}
+
+@tag("vm")
+test "a message already sent when its timer is replaced can be told by its number" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let last: Vec<u64> = []
+        let (_, got, _) = with_driver(0, 0, { (t: leikari.TimerDriver<u64, u64>, _out: std.sync.Channel<leikari.Fired<u64, u64>>) -> () =>
+            let _ = t.after(1, 10, 0)
+            nap(20)
+            // Too late: the first message is in the queue.
+            if t.after(1, 10, 0) is .Some(n) { last.push(n) }
+            nap(20)
+        })
+        assert got.len() == 2
+        assert got.filter { f => f.generation == last[0] }.map { f => f.due } == [30]
+    }
+}
+
+linear enum Mail { Timer { key: str, msg: str }, Ask { to: std.sync.Sink<u64> } }
+
+fn dispose(move m: Mail) -> u64 {
+    match move m { .Timer { .. } => 1, .Ask { to } => { std.sync.Sink.release(move to); 0 } }
+}
+
+@tag("vm")
+test "the destination can be a mailbox of linear messages" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let t = leikari.TimerDriver.new<str, str>(4)
+        let mailbox = std.sync.Channel.new<Mail>(1)
+        let refused = std.sync.Channel.new<Mail>(1)
+        let report = scope {
+            let driver = fork {
+                t.run(mailbox, refused, { (move f: leikari.Fired<str, str>) -> Mail =>
+                    let leikari.Fired { key, msg, .. } = move f
+                    Mail.Timer { key: move key, msg: move msg }
+                })
+            }
+            for key in ["t1", "t2", "t3"] { let _ = t.after(key.clone(), 10, "late") }
+            nap(20)
+            t.close()
+            std.tasks.Task.join_ok(move driver)
+        }
+        leikari.TimerDriver.release(move t)
+        let counts: Vec<u64> = []
+        std.sync.Channel.close_drain(move mailbox) { move m => counts.push(dispose(move m)) }
+        std.sync.Channel.close_drain(move refused) { move m => counts.push(dispose(move m)) }
+        let leikari.TimerReport { left, .. } = move report
+        for m in move left { counts.push(dispose(move m)) }
+        assert counts == [1, 1, 1]
+    }
+}
+
+const TASKS: u64 = 4
+const EACH: u64 = 2000
+const LAST: u64 = TASKS * EACH
+
+/// Arms `EACH` keys of its own. A third is replaced and a third is cancelled.
+fn arm_many(t: leikari.TimerDriver<u64, u64>, me: u64) -> u64 needs { std.sys.Clock } {
+    let armed: u64 = 0
+    for i in 0u64..EACH {
+        let key = me * EACH + i
+        // The message is the earliest time at which it may come.
+        let delay = (i % 40) * MS / 2
+        if t.after(key, delay, std.sys.Clock.now() + delay) is .Some(_) { armed += 1 }
+        if i % 3 == 1 { if t.after(key, 5 * MS, std.sys.Clock.now() + 5 * MS) is .Some(_) { armed += 1 } }
+        if i % 3 == 2 { let _ = t.cancel(key) }
+    }
+    armed
+}
+
+test "nothing is lost, doubled or early, on real threads" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let t = leikari.TimerDriver.new<u64, u64>(16)
+        // Little room, so that many are refused.
+        let out = std.sync.Channel.new<leikari.Fired<u64, u64>>(8)
+        let refused = std.sync.Channel.new<leikari.Fired<u64, u64>>(1000)
+        let over = std.sync.Atomic.new(false)
+        let (report, seen, early) = scope {
+            let driver = fork {
+                t.run(out, refused, { (move f: leikari.Fired<u64, u64>) -> leikari.Fired<u64, u64> =>
+                    if f.key == LAST { over.store(true, .Relaxed) }
+                    f
+                })
+            }
+            let reader = fork {
+                let seen: Vec<leikari.Fired<u64, u64>> = []
+                let early: u64 = 0
+                while read(out) is .Some(f) {
+                    if std.sys.Clock.now() < f.msg { early += 1 }
+                    seen.push(f)
+                }
+                (seen, early)
+            }
+            let a = fork { arm_many(t, 0) }
+            let b = fork { arm_many(t, 1) }
+            let c = fork { arm_many(t, 2) }
+            let d = fork { arm_many(t, 3) }
+            let armed = std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b) + std.tasks.Task.join_ok(move c) + std.tasks.Task.join_ok(move d)
+            assert armed == TASKS * (EACH + (EACH + 1) / 3)
+            // Due after all the others, so they have fired when this one does.
+            let _ = t.after(LAST, 30 * MS, 0)
+            while !over.load(.Relaxed) { nap(MS) }
+            t.close()
+            let report = std.tasks.Task.join_ok(move driver)
+            std.sync.Channel.close(out)
+            let (seen, early) = std.tasks.Task.join_ok(move reader)
+            (move report, move seen, early)
+        }
+        leikari.TimerDriver.release(move t)
+        std.sync.Channel.release(move out)
+        let all = move seen
+        for f in move std.sync.Channel.into_vec(move refused) { all.push(move f) }
+        for f in move report.left { all.push(move f) }
+        assert early == 0
+        assert report.pending == 0
+        let numbers: Set<u64> = Set.new()
+        let keys: Set<u64> = Set.new()
+        for f in all { numbers.insert(f.generation); keys.insert(f.key) }
+        assert numbers.len() == all.len()
+        // A key that was neither replaced nor cancelled, or only replaced, must have fired.
+        for key in 0u64..TASKS * EACH { assert (key % EACH) % 3 == 2 || keys.contains(key) }
+    }
+}
