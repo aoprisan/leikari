@@ -27,13 +27,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the pinned Blood
-        run: |
-          version=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)
-          curl -fsSLo "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
-          sh "$RUNNER_TEMP/install.sh" --version "$version"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - run: blood pkg fetch
+      - uses: ./.github/actions/blood
       - run: blood check
       - run: blood test --slowest 5
       - name: Races, three times more
@@ -56,12 +50,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the pinned Blood
-        run: |
-          version=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)
-          curl -fsSLo "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
-          sh "$RUNNER_TEMP/install.sh" --version "$version"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - run: blood pkg fetch
+      - uses: ./.github/actions/blood
       - name: Every schedule test under 200 interleavings
         run: blood test --tag vm --seeds 0:200
+
+  sanitizers:
+    name: ${{ matrix.sanitizer }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [asan, tsan]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - run: sudo apt-get update -q && sudo apt-get install -yq clang-18 libclang-rt-18-dev
+      # The tests with the simulated scheduler run on a virtual machine, where there is nothing to sanitize.
+      - run: blood test --${{ matrix.sanitizer }} --skip-tag vm

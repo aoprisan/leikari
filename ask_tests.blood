@@ -142,6 +142,7 @@ test "time spent waiting for room is not granted again for the reply" (seed: u64
     }
 }
 
+@tag("vm")
 test "asking a closed mailbox gives the request back" {
     let mailbox = std.sync.Channel.new<Req>(1)
     std.sync.Channel.close(mailbox)

@@ -32,5 +32,6 @@ Milestones 1 to 24 are done.
     5. **Example and benchmark.** Done: `examples/connection.blood`, with a response timeout, a keepalive and backoff. `examples/timer_bench.blood`, with 10, 1,000 and 100,000 armed timers. The numbers are in the README.
 24. **Durations.** Done: `std.time.Duration` in all public calls, before the first release (ADR 22).
 25. **Timers by key in the actor's own loop.** Done: `run_keyed` and `Group.run_keyed`, ADR 24. A cancelled timer never arrives, and a full mailbox keeps none out.
+26. **Fit for daily use.** Done: sanitizers in CI, `just deep` every night with new input, a changelog.
 
 Out of scope: clustering, remote actors, persistence, hot reload, cron.

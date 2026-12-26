@@ -6,6 +6,16 @@ Supervised actors for Blood, on its scoped tasks and channels.
 
 The name: Icelandic for "actor" or "player".
 
+## Status
+
+Version 0.1, for Blood 0.0.23 only. Within the limits below it is meant to be complete and to stay up, and this is what is checked:
+
+- **On every push:** all tests on x86 and ARM, those with a simulated scheduler under 200 orders of events, the races on real threads several times,
+  and the address and thread sanitizers.
+- **Every night:** the property tests and the simulated scheduler with seeds that nobody has tried.
+
+What we cannot give is a stable compiler underneath. How the version numbers work is in the [changelog](CHANGELOG.md).
+
 ## Limits
 
 - **Traps are not supervised.** A trap (overflow, index out of bounds, a failed `assert`) aborts the whole process and skips `defer`. Supervision covers `Step.Crash` and scope cancellation, nothing else.
