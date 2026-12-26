@@ -4,8 +4,9 @@ Lock {
       name: "sponn"
       url: "https://github.com/aoprisan/sponn.git"
       version: "0.1.1"
-      commit: "5f376137f050b277d994ab75f8b8cde57bcb06c0"
-      hash: "blake3:33dff4c45d7e4e488184fb68b6766acbd7de58bc73e1307c7c5b0e8038931215"
+      ref: "refs/tags/v0.1.1"
+      commit: "83064b4b81fa5c2d89959033eb6a5de18ad8cdaa"
+      hash: "blake3:4b4c4e05c3a3d2348d20db94d93aa25d85f03af7eecb42875e4e57a1a3beab4e"
     }
     LockedDep {
       name: "verify"
