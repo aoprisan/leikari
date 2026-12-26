@@ -19,6 +19,16 @@ The name: Icelandic for "actor" or "player".
 - **A blocked handler in a `Pool` holds a worker.** Enough of them stop the pool.
 - **An actor in a `Pool` can start about 5 ms late** if the handler that sent to it goes on working. Send last.
 
+## Use it
+
+With Blood 0.0.23, in your project:
+
+```sh
+blood pkg add https://github.com/aoprisan/leikari.git --name=leikari --branch=main --caps Clock,Random,Scheduler
+```
+
+`--caps` lists what leikari may use: the clock, random numbers for jitter, and threads. Blood refuses to add it without them.
+
 ## Learn it
 
 - [Tutorial](docs/README.md#tutorial): nine short lessons, each with a program you can run
