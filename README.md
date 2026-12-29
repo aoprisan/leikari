@@ -8,7 +8,7 @@ The name: Icelandic for "actor" or "player".
 
 ## Status
 
-Version 0.1, for Blood 0.0.25 only. Within the limits below it is meant to be complete and to stay up, and this is what is checked:
+Version 0.1, for Blood 0.0.26 only. Within the limits below it is meant to be complete and to stay up, and this is what is checked:
 
 - **On every push:** all tests on x86 and ARM, those with a simulated scheduler under 200 orders of events, the races on real threads several times,
   and the address and thread sanitizers.
@@ -32,10 +32,10 @@ What we cannot give is a stable compiler underneath. How the version numbers wor
 
 ## Use it
 
-With Blood 0.0.25, in your project:
+With Blood 0.0.26, in your project. No release supports it yet: v0.1.0 needs 0.0.25 or older, so this takes a commit.
 
 ```sh
-blood pkg add https://github.com/aoprisan/leikari.git --name=leikari --tag=v0.1.0 --caps Clock,Random,Scheduler
+blood pkg add https://github.com/aoprisan/leikari.git --name=leikari --rev=0802ae4b5a5cc574a9839717ba6a353f5ea5ba29 --caps Clock,Random,Scheduler
 ```
 
 It brings [sponn](https://github.com/aoprisan/sponn) along, a small package for durations that needs no capabilities. `--caps` lists what leikari may use: the clock, random numbers for jitter, and threads. Blood refuses to add it without them.
@@ -109,7 +109,7 @@ The plain loop does this without any actors, of course. The point is that thousa
 [`examples/device.blood`](examples/device.blood) polls a pretend device on a timer. When the connection drops, only the device actor restarts, waits longer each time, and connects again.
 
 ```sh
-just setup     # install Blood 0.0.25
+just setup     # install Blood 0.0.26
 just example
 ```
 

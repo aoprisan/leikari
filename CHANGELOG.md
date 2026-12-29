@@ -2,6 +2,12 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0 a minor version may break something; it says so here.
 
+## Unreleased
+
+For Blood 0.0.26. Version 0.1.0 does not compile with it.
+
+- **May break:** the state of an actor must now be `std.Storable`, for `run`, `run_timed`, `run_keyed`, their versions in `Group`, and `Group.run_pool`. Blood 0.0.26 asks for it. A state that borrows from something else no longer compiles; other states need no change.
+
 ## 0.1.0 (2026-12-26)
 
 The first release, for Blood 0.0.23.
