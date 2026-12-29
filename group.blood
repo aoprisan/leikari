@@ -292,7 +292,7 @@ fn Group.path_above(g: Group, path: Vec<u64>) -> Vec<u64> {
 /// with one number at the same time trap. The new one starts with fresh state and with whatever its
 /// mailbox holds. The group's crash history goes on, so this is no way around the restart limit. In a
 /// group that is shutting down it builds its state and then ends in its turn.
-pub fn Group.run<S, M: ?Discard + std.Portable + std.Storable>(
+pub fn Group.run<S: std.Storable, M: ?Discard + std.Portable + std.Storable>(
     g: Group,
     child: u64,
     mailbox: std.sync.Channel<M>,
@@ -315,7 +315,7 @@ pub fn Group.run<S, M: ?Discard + std.Portable + std.Storable>(
 }
 
 /// Runs child number `child` like [[run_timed]].
-pub fn Group.run_timed<S, M: ?Discard + std.Portable + std.Storable>(
+pub fn Group.run_timed<S: std.Storable, M: ?Discard + std.Portable + std.Storable>(
     g: Group,
     child: u64,
     mailbox: std.sync.Channel<M>,
@@ -441,7 +441,7 @@ fn Group.branch(
 /// - All crashes of pool actors are in the group's [[Group.next_crash]], with the actor's number last
 ///   in the path, and not in the pool's.
 /// - The pool belongs to the caller and outlives a restart of the group. Run it in one place at a time.
-pub fn Group.run_pool<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(
+pub fn Group.run_pool<S: std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable>(
     g: Group,
     child: u64,
     pool: Pool<S, M>,

@@ -369,7 +369,7 @@ pub fn Pool.finish<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(m
 
 /// Runs actors on the calling thread until the pool is closed and empty, or the scope is
 /// cancelled. `init` and `receive` get the actor's number. Give every worker the same two.
-pub fn Pool.work<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(
+pub fn Pool.work<S: std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable>(
     p: Pool<S, M>,
     init: |u64| -> S from {},
     receive: |u64, mut S, move M| -> Step from {},
@@ -388,7 +388,7 @@ fn Pool.is_done<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: P
 
 /// The loop of one worker. `pulse` is as in [[serve]], `note` hears of every crash, and `work` of
 /// the actor whose code starts, or `.None` when it ends.
-fn Pool.serve_line<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(
+fn Pool.serve_line<S: std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable>(
     p: Pool<S, M>,
     init: |u64| -> S from {},
     receive: |u64, mut S, move M| -> Step from {},
@@ -448,7 +448,7 @@ fn Pool.stand_up<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(p: 
 }
 
 /// One turn of `actor`: up to `budget` messages.
-fn Pool.turn<S: std.Portable, M: ?Discard + std.Portable + std.Storable>(
+fn Pool.turn<S: std.Portable + std.Storable, M: ?Discard + std.Portable + std.Storable>(
     p: Pool<S, M>,
     actor: u64,
     init: |u64| -> S from {},

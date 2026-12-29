@@ -137,7 +137,7 @@ fn look_at<M: ?Discard>(due: std.sync.Atomic<u64>, now: u64, fire: bool) -> Look
 /// - Every start begins without timers, also after a crash. `init` arms them.
 /// - What is still armed when the actor ends does not fire.
 pub fn run_keyed<
-    S,
+    S: std.Storable,
     M: ?Discard + std.Portable + std.Storable,
     K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable,
     T: std.Clone + std.Portable + std.Storable,
@@ -168,7 +168,7 @@ pub fn run_keyed<
 
 /// Runs child number `child` like [[run_keyed]].
 pub fn Group.run_keyed<
-    S,
+    S: std.Storable,
     M: ?Discard + std.Portable + std.Storable,
     K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable,
     T: std.Clone + std.Portable + std.Storable,

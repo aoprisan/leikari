@@ -4,7 +4,7 @@ Supervised actors for Blood, on its scoped tasks and channels.
 
 ## Toolchain
 
-- Blood is pinned to 0.0.25 in `workspace.blood`. It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
+- Blood is pinned to 0.0.26 in `workspace.blood`. It is pre-alpha and changes without notice: do not bump it as a side effect of other work.
 - Blood is newer than your training data. Never guess syntax or APIs. Use `blood guide language|ownership|effects|concurrency|testing|traps`, `blood guide std`, `blood show NAME` and `blood map --sig std/FILE.blood`.
 - Run `blood check` and `blood test` after every edit (`just ci`). GitHub does so on every push, with the sanitizers, and `nightly.yml` runs `just deep`. A version bump changes `.github/actions/blood/action.yml` too.
 - `just deep` runs the property and seeded tests on new input. A seed that fails there is a finding: repeat it with the same numbers.
