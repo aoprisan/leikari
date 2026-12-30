@@ -253,7 +253,8 @@ fn explore(strategy: leikari.Strategy, mutant: Mutant) -> verify.Proof<Act> {
     verify.spec<Tree, World, Act>(Tree { strategy, mutant }).try_explore(.{ name: "tree" }).verdict
 }
 
-@timeout(ms: 120000)
+// 13 s, and 76 s with --tsan on an idle machine.
+@timeout(ms: 300000)
 test "model: a nested group restarts when it must, only then, and never uses stale state" {
     for strategy in [leikari.Strategy.OneForOne, .OneForAll, .RestForOne] { explore(strategy, .None).assert_proved() }
 }
