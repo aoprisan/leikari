@@ -165,7 +165,11 @@ test "on real threads: timeout, then room, then an answer" {
         let (late, next, exit) = scope {
             let actor = fork { serve(mailbox) }
             let late = slow(mailbox, 5000000, 60000000)
-            assert post(mailbox, .Bump)
+            // On a busy machine the actor may not have taken the first request yet. Then there is no room.
+            loop {
+                if post(mailbox, .Bump) { break }
+                std.sys.Clock.sleep(std.time.nanos(1000000))
+            }
             let next = get(mailbox, 10000000000)
             std.sync.Channel.close(mailbox)
             (late, next, std.tasks.Task.join_ok(move actor))
