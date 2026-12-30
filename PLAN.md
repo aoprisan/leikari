@@ -8,7 +8,7 @@ Milestones 1 to 24 are done.
 4. **Deterministic tests.** Run actors on `Tasks.Deterministic` with `SimClock` under `blood test --engine vm`. Replay a failing schedule from its seed.
 5. **Many actors, few threads.** A fixed set of workers that runs ready mailboxes, with a message budget per turn. Benchmark against one thread per actor and publish both results.
 6. **Timers and backoff.** Exponential backoff with jitter from `Random`, a delayed message to self, and an idle timeout.
-7. **Release.** README with a runnable example (a supervised device connection that reconnects), limits stated first, tag `v0.1.0`. `v0.2.0` is for Blood 0.0.26 and `v0.2.1` for 0.0.27.
+7. **Release.** README with a runnable example (a supervised device connection that reconnects), limits stated first, tag `v0.1.0`. `v0.2.0` is for Blood 0.0.26, `v0.2.1` for 0.0.27 and `v0.2.2` for 0.0.28.
 8. **Rest-for-one.** A third group strategy: a crash restarts the child and those after it, which may depend on it, and leaves earlier ones alone.
 9. **Nested groups.** A whole group as one child of another. Giving up climbs the tree, restarts and shutdown go down it.
 10. **Pool timers.** Delayed messages for pool actors, without a cost for actors that use none.
