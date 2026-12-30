@@ -22,7 +22,7 @@
 | [9. Timers by key](tutorial/9-watchdog.md) | Timeouts that are set again and again, or cancelled |
 | [10. Testing](tutorial/10-testing.md) | The same schedule every time |
 
-You need Blood 0.0.27 (`just setup`). Run the programs from the top folder of the repository.
+You need Blood 0.0.28 (`just setup`). Run the programs from the top folder of the repository.
 
 ## What do I need?
 
