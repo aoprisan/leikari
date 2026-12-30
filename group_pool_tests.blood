@@ -182,8 +182,10 @@ fn crash_next_door(strategy: leikari.Strategy, workers: u64) -> (Vec<u64>, leika
         let s = fork { sender(g, 0, mailbox, p) }
         let w = fork { pool_child(g, 1, p, workers, log) }
         assert p.try_send(0, .Add(5)) is .Ok(_)
+        // On a busy machine the pool may start late, and after the crash it would have nothing to rebuild.
+        while log.len() == 0 { nap(1) }
         // The workers now wait, and look up next at 15 ms. The crash and the messages come before.
-        nap(11)
+        nap(10)
         for m in [Msg.Boom, .Add(1), .Add(1), .Add(1)] { let _ = mailbox.send(m) }
         nap(40)
         g.shutdown()
