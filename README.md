@@ -35,7 +35,7 @@ What we cannot give is a stable compiler underneath. How the version numbers wor
 With Blood 0.0.28, in your project.
 
 ```sh
-blood pkg add https://github.com/aoprisan/leikari.git --name=leikari --tag=v0.2.1 --caps Clock,Random,Scheduler
+blood pkg add https://github.com/aoprisan/leikari.git --name=leikari --tag=v0.2.2 --caps Clock,Random,Scheduler
 ```
 
 It brings [sponn](https://github.com/aoprisan/sponn) along, a small package for durations that needs no capabilities. `--caps` lists what leikari may use: the clock, random numbers for jitter, and threads. Blood refuses to add it without them.
